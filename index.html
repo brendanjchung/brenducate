@@ -544,8 +544,8 @@
 
           <div class="calc-output">
             <span style="font-size:0.8125rem; font-weight:600; color:var(--ink-2);">ESTIMATED MONTHLY MARGIN RECOVERED</span>
-            <div class="out-num tabular" id="calcSavedTotal">$3,510 / mo</div>
-            <p style="font-size:0.875rem; color:var(--ink-2);">Stepping heavy turns down from Claude Sonnet / GPT-4o to Haiku / GPT-4o-mini reduces token burn ~65% on tail steps while preventing runaway loops.</p>
+            <div class="out-num tabular" id="calcSavedTotal">$2,430 / mo</div>
+            <p style="font-size:0.875rem; color:var(--ink-2);">Assumes the first ~40% of each heavy run completes on Claude Sonnet 4.5 / GPT-5 before crossing your soft cap, then steps down to Haiku 4.5 / GPT-5-mini (~75% cheaper on the remaining tail steps).</p>
             <a href="dashboard.html#signup" class="btn btn-primary btn-sm" style="margin-top:1.25rem;">Start protecting margins →</a>
           </div>
         </div>
@@ -575,7 +575,7 @@
           <article class="mode">
             <span class="num">02</span>
             <h3>Recursive tool loops</h3>
-            <p>When a database query or API call times out silently, autonomous agents retry identical calls dozens of times until hit rates explode.</p>
+            <p>When a database query or API call times out silently, autonomous agents retry identical calls dozens of times until token bills explode.</p>
             <div class="mode-fix">
               <span class="label">With Brenducate</span>
               <p>Duplicate actions are fingerprinted locally in memory and halted in under a millisecond before sending the next API request.</p>
@@ -611,7 +611,7 @@
             <div class="pillar-text">
               <span class="pillar-tag">01 · Smart Degradation</span>
               <h3>Step down inside the same model family. Preserves prompt structure &amp; caches.</h3>
-              <p>Once a single run or customer crosses your soft threshold (say $0.25/run or $5/day), Brenducate swaps <code>claude-sonnet-4</code> → <code>claude-3-5-haiku-latest</code> or <code>gpt-4o</code> → <code>gpt-4o-mini</code> — staying sticky for the rest of the run so the fallback model immediately warms and hits its own prompt cache.</p>
+              <p>Once a single run or customer crosses your soft threshold (say $0.25/run or $5/day), Brenducate swaps <code>claude-sonnet-4-5</code> → <code>claude-haiku-4-5</code> or <code>gpt-5</code> → <code>gpt-5-mini</code> — staying sticky for the rest of the run so the fallback model immediately warms and hits its own prompt cache.</p>
               <ul class="ticks">
                 <li>Zero broken API schemas or missing provider keys</li>
                 <li>Sticky per-run step-down protects cache hit economics</li>
@@ -625,7 +625,7 @@
                 <div class="meter"><i style="width:100%"></i></div>
               </div>
               <div class="policy-row">
-                <span class="k">Executed step-down</span><span class="v ok">Sonnet → 3.5 Haiku</span>
+                <span class="k">Executed step-down</span><span class="v ok">Sonnet 4.5 → Haiku 4.5</span>
                 <div class="meter"><i class="ok" style="width:24%"></i></div>
               </div>
               <div class="policy-row">
@@ -720,14 +720,14 @@ client = wrap_openai(
     AsyncOpenAI(),
     pulse=sentinel,
     circuit_breaker=CircuitBreaker(
-        degrade_after_cost_usd=<span class="t-num">0.25</span>,  <span class="t-com"># Step down gpt-4o -> gpt-4o-mini</span>
+        degrade_after_cost_usd=<span class="t-num">0.25</span>,  <span class="t-com"># Step down gpt-5 -> gpt-5-mini</span>
         max_cost_usd=<span class="t-num">1.50</span>,            <span class="t-com"># Hard cap kill switch</span>
     ),
 )
 
 <span class="t-kw">async with</span> sentinel.tenant(<span class="t-str">"acme_corp"</span>):
     stream = <span class="t-kw">await</span> client.chat.completions.create(
-        model=<span class="t-str">"gpt-4o"</span>,
+        model=<span class="t-str">"gpt-5"</span>,
         messages=[{<span class="t-str">"role"</span>: <span class="t-str">"user"</span>, <span class="t-str">"content"</span>: goal}],
         stream=<span class="t-kw">True</span>,
     )
@@ -747,7 +747,7 @@ client = wrap_anthropic(
 <span class="t-com"># Automatically tracks cache_read / cache_write buckets &amp; .stream()</span>
 <span class="t-kw">with</span> sentinel.tenant(<span class="t-str">"acme_corp"</span>):
     <span class="t-kw">with</span> client.messages.stream(
-        model=<span class="t-str">"claude-sonnet-4-20250514"</span>,
+        model=<span class="t-str">"claude-sonnet-4-5-20250929"</span>,
         max_tokens=<span class="t-num">1024</span>,
         messages=[{<span class="t-str">"role"</span>: <span class="t-str">"user"</span>, <span class="t-str">"content"</span>: goal}],
     ) <span class="t-kw">as</span> stream:
@@ -776,39 +776,39 @@ sentinel.flush()  <span class="t-com"># Safe for AWS Lambda &amp; Modal exit</sp
         <div class="plans">
           <div class="plan">
             <div class="plan-top"><span class="plan-name">Open Source / Free</span></div>
-            <p class="plan-for">For solo founders and initial customer validation.</p>
+            <p class="plan-for">For local testing and proving margin savings on your first users.</p>
             <div class="price"><strong>$0</strong><span>forever</span></div>
             <a href="dashboard.html#signup" class="btn btn-secondary">Get started free</a>
             <ul>
-              <li>25,000 tracked calls / month</li>
-              <li>Per-tenant margin ledger &amp; caps</li>
-              <li>Same-family Smart Degradation</li>
+              <li>5,000 tracked calls / month</li>
+              <li>Up to 3 monitored end-tenants</li>
+              <li>Local Smart Degradation &amp; loop breaker</li>
               <li>MIT open-source Python SDK</li>
             </ul>
           </div>
           <div class="plan featured">
             <div class="plan-top"><span class="plan-name">Pro Margin Guard</span><span class="plan-flag">Recommended</span></div>
-            <p class="plan-for">For AI SaaS startups &amp; agencies protecting live margins.</p>
+            <p class="plan-for">For AI SaaS startups &amp; agencies protecting live production margins.</p>
             <div class="price"><strong>$99</strong><span>/ month</span></div>
             <a href="dashboard.html#signup" class="btn btn-primary">Start 14-day free trial</a>
             <ul>
               <li>250,000 tracked calls / month</li>
               <li>Unlimited monitored end-tenants</li>
+              <li>Remote policy sync &amp; 1-click overrides</li>
               <li>Slack &amp; webhook guardrail alerts</li>
-              <li>One-click Force Step-Down / Block overrides</li>
               <li>30-day trace retention</li>
             </ul>
           </div>
           <div class="plan">
             <div class="plan-top"><span class="plan-name">Scale Fleet</span></div>
-            <p class="plan-for">For high-volume agent deployments.</p>
+            <p class="plan-for">For high-volume multi-tenant agent deployments.</p>
             <div class="price"><strong>$299</strong><span>/ month</span></div>
             <a href="dashboard.html#signup" class="btn btn-secondary">Start 14-day free trial</a>
             <ul>
               <li>2,000,000 tracked calls / month</li>
               <li>Custom model degradation maps</li>
               <li>90-day margin audit retention</li>
-              <li>Priority engineering support</li>
+              <li>Direct founder support (email &amp; Slack)</li>
             </ul>
           </div>
         </div>
@@ -829,7 +829,7 @@ sentinel.flush()  <span class="t-com"># Safe for AWS Lambda &amp; Modal exit</sp
           </details>
           <details name="faq">
             <summary>Why do you default Smart Degradation to the same model family?</summary>
-            <p>Swapping <code>claude-sonnet-4</code> → <code>claude-3-5-haiku</code> or <code>gpt-4o</code> → <code>gpt-4o-mini</code> keeps your existing client authentication, tool-call format, and <code>cache_control</code> annotations completely intact. Once a run crosses the soft cap, staying sticky on that fallback model also lets steps 4–8 reuse that model's KV prompt cache.</p>
+            <p>Swapping <code>claude-sonnet-4-5</code> → <code>claude-haiku-4-5</code> or <code>gpt-5</code> → <code>gpt-5-mini</code> keeps your existing client authentication, tool-call format, and <code>cache_control</code> annotations completely intact. Once a run crosses the soft cap, staying sticky on that fallback model also lets steps 4–8 reuse that model's KV prompt cache.</p>
           </details>
           <details name="faq">
             <summary>Will telemetry be lost in AWS Lambda or Modal functions?</summary>
@@ -910,13 +910,13 @@ sentinel.flush()  <span class="t-com"># Safe for AWS Lambda &amp; Modal exit</sp
         ],
         callout: {
           title: 'Same-family step-down preserved prompt structure & recovered $0.31',
-          body: 'After hitting the $0.25/run soft cap at step 2, remaining steps swapped sticky to claude-3-5-haiku-latest so subsequent turns hit the cheaper prompt cache.'
+          body: 'After hitting the $0.25/run soft cap at step 2, remaining steps swapped sticky to claude-haiku-4-5 so subsequent turns hit the cheaper prompt cache.'
         },
       },
       loop: {
         status: 'Loop halted',
         tone: 'halt',
-        meta: [['Tenant', 'globex_inc'], ['Model', 'gpt-4o'], ['Tokens', '18,420'], ['Cost', '$0.14']],
+        meta: [['Tenant', 'globex_inc'], ['Model', 'gpt-5'], ['Tokens', '18,420'], ['Cost', '$0.14']],
         steps: [
           { kind: 'LLM', name: 'plan_sql_query', left: 0, width: 4, note: '140 ms', cost: '$0.01' },
           { kind: 'Tool', name: 'sql_exec(subscriptions)', left: 4, width: 46, note: 'timeout · 3.0 s', tone: 'warn', cost: '$0.04' },
@@ -931,7 +931,7 @@ sentinel.flush()  <span class="t-com"># Safe for AWS Lambda &amp; Modal exit</sp
       ok: {
         status: 'Optimal',
         tone: 'ok',
-        meta: [['Tenant', 'northstar'], ['Model', 'gpt-4o-mini'], ['Cache Hit', '68%'], ['Cost', '$0.014']],
+        meta: [['Tenant', 'northstar'], ['Model', 'gpt-5-mini'], ['Cache Hit', '68%'], ['Cost', '$0.014']],
         steps: [
           { kind: 'LLM', name: 'extract_entities', left: 0, width: 32, note: '380 ms · stream', tone: 'ok', cost: '$0.005' },
           { kind: 'LLM', name: 'enrich_account', left: 32, width: 65, note: '740 ms · 68% cached', tone: 'ok', cost: '$0.009' },
@@ -1014,7 +1014,7 @@ sentinel.flush()  <span class="t-com"># Safe for AWS Lambda &amp; Modal exit</sp
       document.getElementById('calcRunsOut').textContent = runs.toLocaleString();
       document.getElementById('calcHeavyOut').textContent = `${Math.round(heavyPct * 100)}%`;
       document.getElementById('calcCostOut').textContent = `$${cost.toFixed(2)}`;
-      const saved = runs * heavyPct * cost * 0.65;
+      const saved = runs * heavyPct * cost * 0.45;
       document.getElementById('calcSavedTotal').textContent = `$${Math.round(saved).toLocaleString()} / mo`;
     }
     [rRuns, rHeavy, rCost].forEach((el) => el.addEventListener('input', updateCalc));

@@ -214,7 +214,7 @@ client = wrap_openai(
 # Tag requests with your end-customer ID
 with sentinel.tenant("acme_corp"):
     res = client.chat.completions.create(
-        model="gpt-4o",
+        model="gpt-5",
         messages=[{"role": "user", "content": "Analyze Q3 margin drivers"}],
         stream=True,
     )
@@ -276,7 +276,10 @@ function renderMargins(m) {
   document.getElementById('kpiSaved30d').textContent = fmtUsd(m.net_margin_saved_30d_usd);
   document.getElementById('kpiSpend24h').textContent = fmtUsd(m.total_spend_24h_usd);
   document.getElementById('kpiSpend30dSub').textContent = `${fmtUsd(m.total_spend_30d_usd)} spent in last 30 days`;
-  document.getElementById('kpiTenantsCount').textContent = `${m.active_tenants_count} tenants`;
+  const isFreeNonDemo = appState.profile && appState.profile.plan === 'free' && appState.profile.account_id !== 'acc_demo_sandbox';
+  document.getElementById('kpiTenantsCount').textContent = isFreeNonDemo
+    ? `${m.active_tenants_count} / 3 tenants`
+    : `${m.active_tenants_count} tenants`;
   document.getElementById('kpiDegraded24h').textContent = String(m.degraded_calls_24h);
   document.getElementById('kpiKilled24h').textContent = String(m.killed_runs_24h);
   document.getElementById('kpiAlertsSub').textContent = `${m.open_alerts} open alerts`;
@@ -514,7 +517,7 @@ function renderAlerts(alerts) {
 // ── Simulate Realistic Smart Degradation Run ──────────────────────────────────
 
 async function simulateDegradedTrace() {
-  const tenants = ['acme_corp', 'globex_inc', 'northstar_ops', 'whale_saas'];
+  const tenants = ['acme_corp', 'globex_inc', 'northstar_ops'];
   const tid = tenants[Math.floor(Math.random() * tenants.length)];
   const isLoop = Math.random() < 0.3;
 
@@ -522,8 +525,8 @@ async function simulateDegradedTrace() {
     ? {
         tenant_id: tid,
         agent_id: 'sql-analyst',
-        original_model: 'gpt-4o',
-        executed_model: 'gpt-4o',
+        original_model: 'gpt-5',
+        executed_model: 'gpt-5',
         was_degraded: false,
         prompt: 'Analyze monthly recurring cohort retention across Stripe tables',
         status: 'CIRCUIT_KILLED',
@@ -545,8 +548,8 @@ async function simulateDegradedTrace() {
     : {
         tenant_id: tid,
         agent_id: 'support-copilot',
-        original_model: 'claude-sonnet-4-20250514',
-        executed_model: 'claude-3-5-haiku-latest',
+        original_model: 'claude-sonnet-4-5-20250929',
+        executed_model: 'claude-haiku-4-5-20251001',
         was_degraded: true,
         prompt: 'Resolve multi-step invoice refund dispute and cite billing SLA clauses',
         status: 'DEGRADED',
@@ -559,11 +562,11 @@ async function simulateDegradedTrace() {
         latency_ms: 1890,
         hops: 6,
         circuit_tripped: false,
-        guardrail_reason: 'Run crossed $0.25 soft cap; stepped down Sonnet -> Haiku sticky to preserve cache',
+        guardrail_reason: 'Run crossed $0.25 soft cap; stepped down Sonnet 4.5 -> Haiku 4.5 sticky to preserve cache',
         steps: [
-          { step_index: 1, step_type: 'tool', title: 'Anthropic (claude-sonnet-4)', content: 'Steps 1-3 analyzed invoice ledger.' },
-          { step_index: 2, step_type: 'degrade', title: 'Smart Degradation Activated', content: 'Soft cap crossed. Stepped down Sonnet -> claude-3-5-haiku-latest.' },
-          { step_index: 3, step_type: 'final', title: 'Anthropic (claude-3-5-haiku-latest)', content: 'Final reply streamed & cached. Saved $0.0812.' },
+          { step_index: 1, step_type: 'tool', title: 'Anthropic (claude-sonnet-4-5)', content: 'Steps 1-3 analyzed invoice ledger.' },
+          { step_index: 2, step_type: 'degrade', title: 'Smart Degradation Activated', content: 'Soft cap crossed. Stepped down Sonnet 4.5 -> claude-haiku-4-5.' },
+          { step_index: 3, step_type: 'final', title: 'Anthropic (claude-haiku-4-5)', content: 'Final reply streamed & cached. Saved $0.0812.' },
         ],
       };
 

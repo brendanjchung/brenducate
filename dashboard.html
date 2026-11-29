@@ -224,7 +224,7 @@
             <div class="form-grid">
               <div class="field">
                 <label for="polRunDegrade">Per-Run Soft Cap (Step Down USD)</label>
-                <span class="hint">Step down Sonnet → Haiku or 4o → 4o-mini</span>
+                <span class="hint">Step down Sonnet 4.5 → Haiku 4.5 or GPT-5 → GPT-5-mini</span>
                 <input type="number" step="0.01" min="0" id="polRunDegrade" class="input-control" required>
               </div>
               <div class="field">
@@ -352,18 +352,18 @@
       <button type="button" class="btn btn-sm btn-ghost" id="closeUpgradeDialogBtn" aria-label="Close upgrade modal">✕</button>
     </div>
     <div class="dialog-body">
-      <p class="muted" style="margin-bottom: 1rem;">Start a 14-day free trial via Stripe Checkout. Cancel anytime.</p>
+      <p class="muted" style="margin-bottom: 1rem;">Free plan includes 5,000 calls/mo &amp; up to 3 tenants. Upgrade with a 14-day free trial via Stripe Checkout. Cancel anytime.</p>
       <div class="form-grid" style="margin-bottom: 1rem;">
         <div class="card" style="box-shadow: none;">
           <strong>Pro Margin Guard</strong>
           <div style="font-family: var(--serif); font-size: 2rem; margin: 0.375rem 0;">$99 <span class="subtle-text">/mo</span></div>
-          <p class="subtle-text" style="margin-bottom: 1rem;">Up to 250,000 LLM calls/mo + Slack webhooks &amp; 30d history.</p>
+          <p class="subtle-text" style="margin-bottom: 1rem;">Unlimited tenants, 250,000 calls/mo, Slack alerts &amp; 30d history.</p>
           <button type="button" class="btn btn-primary btn-block checkout-plan-btn" data-plan="pro">Select Pro ($99/mo)</button>
         </div>
         <div class="card" style="box-shadow: none;">
           <strong>Scale Fleet</strong>
           <div style="font-family: var(--serif); font-size: 2rem; margin: 0.375rem 0;">$299 <span class="subtle-text">/mo</span></div>
-          <p class="subtle-text" style="margin-bottom: 1rem;">Up to 2,000,000 calls/mo + custom degradation maps.</p>
+          <p class="subtle-text" style="margin-bottom: 1rem;">2,000,000 calls/mo, custom degradation maps &amp; direct founder support.</p>
           <button type="button" class="btn btn-secondary btn-block checkout-plan-btn" data-plan="scale">Select Scale ($299/mo)</button>
         </div>
       </div>

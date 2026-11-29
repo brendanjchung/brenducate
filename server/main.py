@@ -98,19 +98,22 @@ PLANS_CONFIG = {
     "free": {
         "name": "Open Source / Free",
         "price_usd": 0,
-        "runs_limit": 25_000,
+        "runs_limit": 5_000,
+        "tenants_limit": 3,
         "price_id": os.getenv("STRIPE_PRICE_FREE", ""),
     },
     "pro": {
         "name": "Pro Margin Guard",
         "price_usd": 99,
         "runs_limit": 250_000,
+        "tenants_limit": None,
         "price_id": os.getenv("STRIPE_PRICE_PRO", ""),
     },
     "scale": {
         "name": "Scale Fleet",
         "price_usd": 299,
         "runs_limit": 2_000_000,
+        "tenants_limit": None,
         "price_id": os.getenv("STRIPE_PRICE_SCALE", ""),
     },
 }
@@ -146,6 +149,60 @@ def _require_non_demo(acc: Account, action: str) -> None:
             status_code=403,
             detail=f"Create a free workspace to {action} (disabled on shared demo sandbox).",
         )
+
+
+def _enforce_plan_limits(db: Session, acc: Account, tenant_id: str) -> None:
+    """
+    Enforce monthly call & monitored-tenant caps for non-demo workspaces.
+    Because the SDK is fail-open, a 402 here never disrupts customer LLM calls.
+    """
+    if acc.id == "acc_demo_sandbox":
+        return
+
+    plan_key = (acc.plan or "free").lower()
+    plan_meta = PLANS_CONFIG.get(plan_key, PLANS_CONFIG["free"])
+    month_start_str = datetime.now(timezone.utc).strftime("%Y-%m-01")
+
+    tenants_limit = plan_meta.get("tenants_limit")
+    if tenants_limit is not None:
+        existing_rows = (
+            db.query(TenantUsageRollup.tenant_id)
+            .filter(
+                TenantUsageRollup.account_id == acc.id,
+                TenantUsageRollup.period_date >= month_start_str,
+            )
+            .distinct()
+            .all()
+        )
+        existing_tenants = {r[0] for r in existing_rows}
+        if tenant_id not in existing_tenants and len(existing_tenants) >= tenants_limit:
+            raise HTTPException(
+                status_code=402,
+                detail=(
+                    f"Free plan limit reached ({tenants_limit} monitored tenants/month). "
+                    f"Upgrade to Pro ($99/mo) in the dashboard for unlimited tenants."
+                ),
+            )
+
+    runs_limit = plan_meta.get("runs_limit")
+    if runs_limit:
+        total_runs = (
+            db.query(func.coalesce(func.sum(TenantUsageRollup.run_count), 0))
+            .filter(
+                TenantUsageRollup.account_id == acc.id,
+                TenantUsageRollup.period_date >= month_start_str,
+            )
+            .scalar()
+            or 0
+        )
+        if int(total_runs) >= int(runs_limit):
+            raise HTTPException(
+                status_code=402,
+                detail=(
+                    f"Monthly plan limit reached ({runs_limit:,} tracked calls/mo). "
+                    f"Upgrade your workspace plan in the dashboard."
+                ),
+            )
 
 
 def _append_query_params(url: str, params: Dict[str, str]) -> str:
@@ -444,6 +501,7 @@ def _persist_single_trace(
     )
     steps_json = json.dumps([s.model_dump() for s in body.steps]) if body.steps else "[]"
     tenant_id = (body.tenant_id or "default").strip() or "default"
+    _enforce_plan_limits(db, acc, tenant_id)
 
     trace = Trace(
         id=trace_id,

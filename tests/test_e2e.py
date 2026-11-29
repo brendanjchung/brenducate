@@ -956,6 +956,97 @@ class TestBrenducateE2E(unittest.TestCase):
         self.assertEqual(me["plan"], "scale")
         sentinel._client.stop()
 
+    def test_10_free_tier_limits_enforced_and_lifted_on_pro(self):
+        """
+        Verify:
+          1. Free workspaces allow up to 3 distinct monitored tenants per month.
+          2. Ingesting a 4th distinct tenant returns HTTP 402 (while existing 3 tenants still succeed).
+          3. Upgrading to Pro immediately lifts the 3-tenant cap.
+        """
+        signup = self.client.post(
+            "/v1/auth/signup",
+            json={
+                "team_name": "Free Cap Startup",
+                "email": "freecap@test.ai",
+                "password": "password123",
+            },
+        ).json()
+        headers = {"Authorization": f"Bearer {signup['api_key']}"}
+
+        for tid in ("t_one", "t_two", "t_three"):
+            r = self.client.post(
+                "/v1/telemetry/traces",
+                headers=headers,
+                json={
+                    "tenant_id": tid,
+                    "agent_id": "bot",
+                    "original_model": "gpt-5",
+                    "executed_model": "gpt-5",
+                    "cost_usd": 0.02,
+                },
+            )
+            self.assertEqual(r.status_code, 202)
+
+        # Existing tenant continues working cleanly
+        r_repeat = self.client.post(
+            "/v1/telemetry/traces",
+            headers=headers,
+            json={
+                "tenant_id": "t_one",
+                "agent_id": "bot",
+                "original_model": "gpt-5",
+                "executed_model": "gpt-5",
+                "cost_usd": 0.01,
+            },
+        )
+        self.assertEqual(r_repeat.status_code, 202)
+
+        # 4th distinct tenant on Free plan returns 402 Payment Required
+        r_fourth = self.client.post(
+            "/v1/telemetry/traces",
+            headers=headers,
+            json={
+                "tenant_id": "t_four",
+                "agent_id": "bot",
+                "original_model": "gpt-5",
+                "executed_model": "gpt-5",
+                "cost_usd": 0.02,
+            },
+        )
+        self.assertEqual(r_fourth.status_code, 402)
+        self.assertIn("3 monitored tenants", r_fourth.json()["detail"])
+
+        # Upgrade via checkout webhook to Pro -> 4th tenant immediately succeeds
+        wh = self.client.post(
+            "/v1/billing/webhook",
+            json={
+                "type": "checkout.session.completed",
+                "data": {
+                    "object": {
+                        "customer": "cus_pro_cap",
+                        "subscription": "sub_pro_cap",
+                        "amount_total": 9900,
+                        "customer_details": {"email": "freecap@test.ai"},
+                        "metadata": {"plan": "pro"},
+                    }
+                },
+            },
+        )
+        self.assertEqual(wh.status_code, 200)
+
+        r_fourth_after = self.client.post(
+            "/v1/telemetry/traces",
+            headers=headers,
+            json={
+                "tenant_id": "t_four",
+                "agent_id": "bot",
+                "original_model": "gpt-5",
+                "executed_model": "gpt-5",
+                "cost_usd": 0.02,
+            },
+        )
+        self.assertEqual(r_fourth_after.status_code, 202)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
