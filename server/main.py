@@ -1015,6 +1015,7 @@ def health():
     return {
         "status": "ok",
         "service": "Brenducate API",
-        "version": "0.2.0",
+        "version": "0.2.1",
         "database": engine.dialect.name,
+        "stripe_configured": bool(os.getenv("STRIPE_SECRET_KEY", "").strip()),
     }
