@@ -82,8 +82,8 @@ from schemas import (
 
 load_dotenv()
 
-STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "").strip()
-STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
+STRIPE_SECRET_KEY = "".join(os.getenv("STRIPE_SECRET_KEY", "").split())
+STRIPE_WEBHOOK_SECRET = "".join(os.getenv("STRIPE_WEBHOOK_SECRET", "").split())
 STRIPE_PAYMENT_LINK_PRO = os.getenv("STRIPE_PAYMENT_LINK_PRO", "").strip()
 STRIPE_PAYMENT_LINK_SCALE = os.getenv("STRIPE_PAYMENT_LINK_SCALE", "").strip()
 FRONTEND_URL = os.getenv(
@@ -912,10 +912,15 @@ def create_checkout_session(body: CreateCheckoutSessionRequest, db: Session = De
                 cancel_url=cancel_url,
             )
             return CheckoutSessionResponse(checkout_url=session.url, session_id=session.id, plan=plan_key)
-        except Exception:
+        except Exception as e:
+            err_type = type(e).__name__
+            err_code = getattr(e, "code", None)
+            err_param = getattr(e, "param", None)
+            err_status = getattr(e, "http_status", None)
+            print(f"[Brenducate Stripe Error] type={err_type} status={err_status} code={err_code} param={err_param}")
             raise HTTPException(
                 status_code=500,
-                detail="Unable to start Stripe Checkout right now. Please try again or email brendan@brenducate.com.",
+                detail=f"Unable to start Stripe Checkout ({err_type}:{err_code or err_status or 'unknown'}). Please try again or email brendan@brenducate.com.",
             )
 
     payment_link = STRIPE_PAYMENT_LINK_PRO if plan_key == "pro" else STRIPE_PAYMENT_LINK_SCALE
