@@ -895,7 +895,6 @@ def create_checkout_session(body: CreateCheckoutSessionRequest, db: Session = De
                 }
             )
             session = stripe.checkout.Session.create(
-                payment_method_types=["card"],
                 mode="subscription",
                 customer_email=body.email.strip().lower(),
                 line_items=[line_item],
@@ -917,10 +916,16 @@ def create_checkout_session(body: CreateCheckoutSessionRequest, db: Session = De
             err_code = getattr(e, "code", None)
             err_param = getattr(e, "param", None)
             err_status = getattr(e, "http_status", None)
-            print(f"[Brenducate Stripe Error] type={err_type} status={err_status} code={err_code} param={err_param}")
+            err_msg = getattr(getattr(e, "error", None), "message", None)
+            print(f"[Brenducate Stripe Error] type={err_type} status={err_status} code={err_code} param={err_param} msg={err_msg}")
+            safe_reason = f"{err_type}:{err_code or err_status or 'unknown'}"
+            if err_param:
+                safe_reason += f"({err_param})"
+            if err_msg and "sk_live" not in str(err_msg) and "Bearer" not in str(err_msg):
+                safe_reason += f" - {err_msg}"
             raise HTTPException(
                 status_code=500,
-                detail=f"Unable to start Stripe Checkout ({err_type}:{err_code or err_status or 'unknown'}). Please try again or email brendan@brenducate.com.",
+                detail=f"Unable to start Stripe Checkout ({safe_reason}). Please try again or email brendan@brenducate.com.",
             )
 
     payment_link = STRIPE_PAYMENT_LINK_PRO if plan_key == "pro" else STRIPE_PAYMENT_LINK_SCALE
