@@ -1,30 +1,48 @@
 <div align="center">
   <h1>Brenducate</h1>
-  <p><strong>Per-Tenant Margin Guardrails, Same-Family Smart Degradation &amp; Sub-Millisecond Loop Interception for AI Products</strong></p>
+  <p><strong>In-Process Per-Tenant Margin Guardrails, Same-Family Smart Degradation &amp; Sub-Millisecond Loop Interception for Python &amp; TypeScript / Next.js</strong></p>
 </div>
 
 ---
 
 ## What Brenducate Does
 
-1. **Per-Tenant Unit Economics:** Attribute every LLM request and token to an end-customer (`with sentinel.tenant("acme_corp"):`). Spot unprofitable power-users immediately.
-2. **Same-Family Smart Degradation:** Automatically step heavy runs or high-spend tenants down within the same provider family (`claude-sonnet-4` → `claude-3-5-haiku-latest`, `gpt-4o` → `gpt-4o-mini`) while keeping tool schemas and prompt caches intact.
-3. **Sub-Millisecond In-Process Breakers:** Kill infinite duplicate tool loops and hard spend overruns in memory (`<1ms`) before the next API request leaves your box.
-4. **OpenAI &amp; Anthropic Exact Metering:** Wraps `OpenAI`, `AsyncOpenAI`, `Anthropic`, and `AsyncAnthropic`, injects `stream_options={"include_usage": True}` automatically on OpenAI streams, and separates uncached, cached-read, cache-write, and reasoning tokens.
-5. **Serverless Safe &amp; Fail-Open:** Background batch queue + `flush()` / `atexit` hooks for AWS Lambda and Modal. SDK errors never crash production calls.
+1. **Per-Tenant Unit Economics:** Attribute every LLM request and token to an end-customer (`with sentinel.tenant("acme_corp"):` or `sentinel.withTenant("acme_corp", ...)`). Spot unprofitable power-users immediately.
+2. **Same-Family Smart Degradation:** Automatically step heavy runs or high-spend tenants down within the same provider family (`claude-sonnet-4-5` → `claude-haiku-4-5`, `gpt-5` → `gpt-5-mini`) while keeping tool schemas and prompt caches intact.
+3. **Sub-Millisecond In-Process Breakers:** Kill infinite duplicate tool loops and hard spend overruns in memory (`<1ms`) before the next API request leaves your server—zero external proxy latency.
+4. **OpenAI, Anthropic &amp; Vercel AI SDK Metering:** Native wrappers for Python (`OpenAI`, `AsyncOpenAI`, `Anthropic`, `AsyncAnthropic`) and TypeScript/Next.js (`openai`, `@anthropic-ai/sdk`, Vercel AI SDK `wrapLanguageModel`). Auto-injects `stream_options={"include_usage": True}` and accurately separates uncached, cached-read, cache-write, and reasoning tokens.
+5. **Serverless Safe &amp; Fail-Open:** Background batch queue + `flush()` hooks for Next.js `after()`, Vercel `waitUntil()`, AWS Lambda, and Modal. SDK errors never crash production traffic.
 
 ---
 
-## Quick Start
+## Open-Source TypeScript / Next.js SDK (`sdk-ts/`)
 
 ```bash
-# Run FastAPI backend (port 8000) & dashboard + landing page (port 3032)
-python3 start.py
+npm install brenducate
 ```
 
-- **Landing Page:** http://localhost:3032/index.html
-- **Margin Control Dashboard:** http://localhost:3032/dashboard.html
-- **Telemetry API Docs:** http://localhost:8000/docs
+```ts
+import { after } from "next/server";
+import { streamText, wrapLanguageModel } from "ai";
+import { openai } from "@ai-sdk/openai";
+import { Brenducate, CircuitBreaker, brenducateMiddleware } from "brenducate";
+
+const sentinel = new Brenducate({ apiKey: process.env.BRENDUCATE_API_KEY });
+
+const model = wrapLanguageModel({
+  model: openai("gpt-5"),
+  middleware: brenducateMiddleware({
+    pulse: sentinel,
+    circuitBreaker: new CircuitBreaker({ degradeAfterCostUsd: 0.25, maxCostUsd: 1.5 }),
+    resolveFallbackModel: (id) => openai(id), // Auto step-down gpt-5 -> gpt-5-mini
+  }),
+});
+
+const result = await sentinel.withTenant("acme_corp", () =>
+  streamText({ model, prompt: "Analyze Q3 margin drivers" })
+);
+after(() => sentinel.flush());
+```
 
 ---
 
@@ -32,8 +50,6 @@ python3 start.py
 
 ```bash
 pip install brenducate-sdk
-# or locally:
-pip install -e sdk/
 ```
 
 ```python
@@ -49,7 +65,7 @@ client = wrap_openai(
 
 with sentinel.tenant("acme_corp"):
     resp = client.chat.completions.create(
-        model="gpt-4o",
+        model="gpt-5",
         messages=[{"role": "user", "content": "Analyze quarterly support trends"}],
         stream=True,
     )
@@ -62,12 +78,22 @@ with sentinel.tenant("acme_corp"):
 ## Automated Tests
 
 ```bash
+# Python backend & SDK E2E tests (10 tests)
 python3 tests/test_e2e.py
+
+# TypeScript / Next.js SDK build + tests (5 tests)
+cd sdk-ts && npm test
 ```
 
 ---
 
-## Production Deployment (Zero-Budget Free Tier)
+## Local Development & Deployment
 
-- **Database:** Paste a free-tier PostgreSQL `DATABASE_URL` from Neon or Supabase plus `SESSION_SECRET` into Vercel / Render environment variables.
-- **Deploy:** Connect repo to Vercel (`vercel.json` serves static pages + FastAPI backend on `/v1/*`).
+```bash
+# Run FastAPI backend (port 8000) & dashboard + landing page (port 3032)
+python3 start.py
+```
+
+- **Live App & Sandbox:** https://www.brenducate.com
+- **PyPI:** https://pypi.org/project/brenducate-sdk/
+- **npm:** https://www.npmjs.com/package/brenducate

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Brenducate — Stop heavy users &amp; loops from eating AI margins</title>
-  <meta name="description" content="In-process OpenAI & Anthropic margin guardrails: per-tenant spend caps, same-family Smart Degradation, and <1ms loop interception with zero proxy latency.">
+  <meta name="description" content="In-process OpenAI, Anthropic & Vercel AI SDK margin guardrails for Python and TypeScript/Next.js: per-tenant spend caps, same-family Smart Degradation, and <1ms loop interception with zero proxy latency.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Instrument+Sans:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap" rel="stylesheet">
@@ -459,21 +459,25 @@
     <section class="hero">
       <div class="container">
         <a href="#integration" class="announce">
-          <span class="tag">Open Source SDK v0.2.1</span>
-          Same-family Smart Degradation for OpenAI &amp; Anthropic
+          <span class="tag">Python &amp; TypeScript SDKs v0.2.1</span>
+          Same-family Smart Degradation for OpenAI, Anthropic &amp; Vercel AI SDK
           <span class="chev" aria-hidden="true">→</span>
         </a>
 
         <h1>Stop heavy users and loops from eating AI margins.</h1>
-        <p class="hero-sub">No external gateway. Zero proxy latency. Brenducate runs in-process inside your OpenAI and Anthropic clients to cap per-customer spend, step expensive runs down to cheaper same-family models, and halt infinite loops in &lt;1ms—fail-open by design.</p>
+        <p class="hero-sub">No external gateway. Zero proxy latency. Brenducate runs in-process inside your Python or TypeScript/Next.js app to cap per-customer spend, step expensive runs down to cheaper same-family models, and halt infinite loops in &lt;1ms—fail-open by design.</p>
 
         <div class="hero-ctas">
           <a href="dashboard.html#signup" class="btn btn-primary">Get started free <span class="arrow" aria-hidden="true">→</span></a>
           <a href="dashboard.html#sandbox" class="btn btn-secondary">Explore live sandbox</a>
         </div>
-        <div class="hero-pip">
+        <div class="hero-pip" style="display:flex; justify-content:center; flex-wrap:wrap; gap:0.5rem;">
           <button type="button" class="pip" data-copy="pip install brenducate-sdk">
             <span><span class="dollar">$</span> pip install brenducate-sdk</span>
+            <span class="copy-label">Copy</span>
+          </button>
+          <button type="button" class="pip" data-copy="npm install brenducate">
+            <span><span class="dollar">$</span> npm install brenducate</span>
             <span class="copy-label">Copy</span>
           </button>
         </div>
@@ -511,8 +515,8 @@
         </div>
 
         <div class="stack-row">
-          <span class="label">Native in-process wrappers for</span>
-          <span>OpenAI Chat &amp; Responses</span><span>AsyncOpenAI</span><span>Anthropic</span><span>AsyncAnthropic</span><span>AWS Lambda</span><span>Modal</span>
+          <span class="label">Native in-process wrappers for Python &amp; TypeScript</span>
+          <span>OpenAI Chat &amp; Responses</span><span>Anthropic</span><span>Vercel AI SDK</span><span>Next.js App Router</span><span>AWS Lambda</span><span>Modal</span>
         </div>
       </div>
     </section>
@@ -667,10 +671,10 @@
             <div class="pillar-text">
               <span class="pillar-tag">03 · Serverless-Safe &amp; Open Source</span>
               <h3>Zero blocking network latency. Fails open if anything happens.</h3>
-              <p>Limit checks execute inside your Python runtime in under a millisecond using locally cached policy snapshots. Traces flush asynchronously via a background queue with explicit <code>flush()</code> and <code>atexit</code> hooks for AWS Lambda and Modal.</p>
+              <p>Limit checks execute inside your Python or Node/Next.js runtime in under a millisecond using locally cached policy snapshots. Traces flush asynchronously via a background queue with explicit <code>flush()</code> hooks for Next.js <code>after()</code>, Vercel <code>waitUntil()</code>, AWS Lambda, and Modal.</p>
               <ul class="ticks">
-                <li>100% open-source MIT Python SDK inspectable on GitHub</li>
-                <li>Works identically with sync &amp; async clients</li>
+                <li>100% open-source MIT Python &amp; TypeScript SDKs on GitHub</li>
+                <li>Zero runtime dependencies in TypeScript; sync &amp; async in Python</li>
                 <li>Real Slack webhook alerts when caps trip</li>
               </ul>
             </div>
@@ -693,24 +697,46 @@
           <div>
             <div class="section-head">
               <span class="eyebrow">1-Line SDK Integration</span>
-              <h2>Built purely for OpenAI &amp; Anthropic Python clients.</h2>
-              <p>Zero multi-framework callback bloat. Wrapping the underlying <code>OpenAI</code> or <code>Anthropic</code> client protects custom loops, FastAPI backends, and serverless workers alike.</p>
+              <h2>Built purely for OpenAI, Anthropic &amp; Vercel AI SDK.</h2>
+              <p>Zero multi-framework callback bloat. Drop directly into Next.js App Router, Vercel AI SDK, FastAPI, or serverless workers with zero external proxy.</p>
             </div>
             <ol class="steps">
-              <li><span class="step-num">1</span><div><strong>Install open-source SDK</strong><p><code>pip install brenducate-sdk</code></p></div></li>
-              <li><span class="step-num">2</span><div><strong>Wrap your sync or async client</strong><p>Use <code>wrap_openai</code> or <code>wrap_anthropic</code> once at startup.</p></div></li>
-              <li><span class="step-num">3</span><div><strong>Scope requests by tenant</strong><p>Wrap execution in <code>with sentinel.tenant("acme_corp"):</code> and call <code>flush()</code> on Lambda exit.</p></div></li>
+              <li><span class="step-num">1</span><div><strong>Install open-source SDK</strong><p><code>npm install brenducate</code> or <code>pip install brenducate-sdk</code></p></div></li>
+              <li><span class="step-num">2</span><div><strong>Wrap your client or Vercel model</strong><p>Use <code>brenducateMiddleware</code>, <code>wrapOpenAI</code>, or <code>wrap_openai</code> once at startup.</p></div></li>
+              <li><span class="step-num">3</span><div><strong>Scope requests by tenant</strong><p>Bind each customer with <code>withTenant("acme_corp")</code> and call <code>flush()</code> in <code>after()</code> or Lambda exit.</p></div></li>
             </ol>
           </div>
 
           <div class="code">
             <div class="code-tabs" role="tablist" aria-label="SDK Integration Examples">
-              <button type="button" class="code-tab" role="tab" id="tab-oai" aria-controls="panel-oai" aria-selected="true">OpenAI (Sync &amp; Async)</button>
-              <button type="button" class="code-tab" role="tab" id="tab-ant" aria-controls="panel-ant" aria-selected="false" tabindex="-1">Anthropic (Sync &amp; Async)</button>
+              <button type="button" class="code-tab" role="tab" id="tab-ts" aria-controls="panel-ts" aria-selected="true">Next.js / Vercel AI SDK</button>
+              <button type="button" class="code-tab" role="tab" id="tab-oai" aria-controls="panel-oai" aria-selected="false" tabindex="-1">OpenAI (Python)</button>
+              <button type="button" class="code-tab" role="tab" id="tab-ant" aria-controls="panel-ant" aria-selected="false" tabindex="-1">Anthropic (Python)</button>
               <button type="button" class="code-copy" id="codeCopy">Copy</button>
             </div>
 
-<div role="tabpanel" id="panel-oai" aria-labelledby="tab-oai"><pre><code><span class="t-kw">from</span> openai <span class="t-kw">import</span> AsyncOpenAI
+<div role="tabpanel" id="panel-ts" aria-labelledby="tab-ts"><pre><code><span class="t-kw">import</span> { after } <span class="t-kw">from</span> <span class="t-str">"next/server"</span>;
+<span class="t-kw">import</span> { streamText, wrapLanguageModel } <span class="t-kw">from</span> <span class="t-str">"ai"</span>;
+<span class="t-kw">import</span> { openai } <span class="t-kw">from</span> <span class="t-str">"@ai-sdk/openai"</span>;
+<span class="t-kw">import</span> { Brenducate, CircuitBreaker, brenducateMiddleware } <span class="t-kw">from</span> <span class="t-str">"brenducate"</span>;
+
+<span class="t-kw">const</span> sentinel = <span class="t-kw">new</span> Brenducate({ apiKey: process.env.BRENDUCATE_API_KEY });
+
+<span class="t-kw">const</span> model = wrapLanguageModel({
+  model: openai(<span class="t-str">"gpt-5"</span>),
+  middleware: brenducateMiddleware({
+    pulse: sentinel,
+    circuitBreaker: <span class="t-kw">new</span> CircuitBreaker({ degradeAfterCostUsd: <span class="t-num">0.25</span>, maxCostUsd: <span class="t-num">1.50</span> }),
+    resolveFallbackModel: (id) =&gt; openai(id), <span class="t-com">// Steps down gpt-5 -&gt; gpt-5-mini</span>
+  }),
+});
+
+<span class="t-kw">const</span> result = <span class="t-kw">await</span> sentinel.withTenant(<span class="t-str">"acme_corp"</span>, () =&gt;
+  streamText({ model, prompt: goal })
+);
+after(() =&gt; sentinel.flush()); <span class="t-com">// Serverless-safe flush on Vercel</span></code></pre></div>
+
+<div role="tabpanel" id="panel-oai" aria-labelledby="tab-oai" hidden><pre><code><span class="t-kw">from</span> openai <span class="t-kw">import</span> AsyncOpenAI
 <span class="t-kw">from</span> brenducate <span class="t-kw">import</span> Brenducate, CircuitBreaker, wrap_openai
 
 sentinel = Brenducate(api_key=<span class="t-str">"br_live_..."</span>)
@@ -783,7 +809,7 @@ sentinel.flush()  <span class="t-com"># Safe for AWS Lambda &amp; Modal exit</sp
               <li>5,000 tracked calls / month</li>
               <li>Up to 3 monitored end-tenants</li>
               <li>Local Smart Degradation &amp; loop breaker</li>
-              <li>MIT open-source Python SDK</li>
+              <li>MIT open-source Python &amp; TypeScript SDKs</li>
             </ul>
           </div>
           <div class="plan featured">
@@ -832,8 +858,8 @@ sentinel.flush()  <span class="t-com"># Safe for AWS Lambda &amp; Modal exit</sp
             <p>Swapping <code>claude-sonnet-4-5</code> → <code>claude-haiku-4-5</code> or <code>gpt-5</code> → <code>gpt-5-mini</code> keeps your existing client authentication, tool-call format, and <code>cache_control</code> annotations completely intact. Once a run crosses the soft cap, staying sticky on that fallback model also lets steps 4–8 reuse that model's KV prompt cache.</p>
           </details>
           <details name="faq">
-            <summary>Will telemetry be lost in AWS Lambda or Modal functions?</summary>
-            <p>No. Alongside our non-blocking daemon batch queue, Brenducate registers an automatic <code>atexit</code> drain and provides an explicit <code>sentinel.flush()</code> / <code>await sentinel.aflush()</code> call for handler teardown.</p>
+            <summary>Will telemetry be lost in Vercel, AWS Lambda, or Modal serverless functions?</summary>
+            <p>No. Alongside our non-blocking background batch queue, Brenducate provides explicit <code>await sentinel.flush()</code> for Next.js <code>after()</code> / Vercel <code>waitUntil()</code> and <code>atexit</code> + <code>sentinel.flush()</code> in Python for AWS Lambda and Modal.</p>
           </details>
           <details name="faq">
             <summary>Does wrapping <code>OpenAI</code> or <code>Anthropic</code> add request latency?</summary>
@@ -869,14 +895,14 @@ sentinel.flush()  <span class="t-com"># Safe for AWS Lambda &amp; Modal exit</sp
         </div>
         <div>
           <h5>Developers</h5>
-          <ul><li><a href="#integration">OpenAI &amp; Anthropic SDK</a></li><li><a href="https://github.com/brendanjchung/brenducate" target="_blank" rel="noopener">GitHub</a></li><li><a href="https://pypi.org/project/brenducate-sdk/" target="_blank" rel="noopener">PyPI</a></li></ul>
+          <ul><li><a href="#integration">Python &amp; TypeScript SDKs</a></li><li><a href="https://github.com/brendanjchung/brenducate" target="_blank" rel="noopener">GitHub</a></li><li><a href="https://pypi.org/project/brenducate-sdk/" target="_blank" rel="noopener">PyPI</a></li><li><a href="https://www.npmjs.com/package/brenducate" target="_blank" rel="noopener">npm</a></li></ul>
         </div>
         <div>
           <h5>Company &amp; Legal</h5>
           <ul><li><a href="dashboard.html#signup">Get started</a></li><li><a href="dashboard.html#login">Sign in</a></li><li><a href="privacy.html">Privacy Policy</a></li><li><a href="terms.html">Terms of Service</a></li></ul>
         </div>
       </div>
-      <div class="footer-bottom"><span>© 2026 Brenducate · brendan@brenducate.com</span><span>MIT Open-Source Python SDK</span></div>
+      <div class="footer-bottom"><span>© 2026 Brenducate · brendan@brenducate.com</span><span>MIT Open-Source Python &amp; TypeScript SDKs</span></div>
     </div>
   </footer>
 

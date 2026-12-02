@@ -9,6 +9,8 @@ __pycache__/
 build/
 develop-eggs/
 dist/
+sdk-ts/dist/
+node_modules/
 downloads/
 eggs/
 .eggs/

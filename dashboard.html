@@ -216,7 +216,7 @@
           <div class="card-header">
             <div>
               <h2 class="card-title">Global Guardrail &amp; Degradation Policy</h2>
-              <p class="subtle-text">Synced every 60s to your Python SDKs and enforced in-process in &lt;1ms.</p>
+              <p class="subtle-text">Synced every 60s to your Python &amp; TypeScript SDKs and enforced in-process in &lt;1ms.</p>
             </div>
           </div>
 
@@ -280,8 +280,12 @@
       <div class="split-2">
         <div class="card">
           <div class="card-header">
-            <h2 class="card-title">1-Line SDK Setup (OpenAI &amp; Anthropic)</h2>
-            <button type="button" class="btn btn-xs btn-secondary" id="copySdkSnippetBtn">Copy Snippet</button>
+            <h2 class="card-title">1-Line SDK Setup (Python &amp; TypeScript)</h2>
+            <div style="display:flex; gap:0.375rem; align-items:center;">
+              <button type="button" class="btn btn-xs btn-primary" id="sdkLangTsBtn">Next.js / TS</button>
+              <button type="button" class="btn btn-xs btn-secondary" id="sdkLangPyBtn">Python</button>
+              <button type="button" class="btn btn-xs btn-secondary" id="copySdkSnippetBtn">Copy</button>
+            </div>
           </div>
           <pre class="code-box" id="sdkSnippetPre"></pre>
 

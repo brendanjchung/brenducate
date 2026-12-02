@@ -1,0 +1,63 @@
+{
+  "name": "brenducate",
+  "version": "0.2.1",
+  "description": "In-process OpenAI, Anthropic, & Vercel AI SDK margin guardrails: per-tenant spend caps, same-family Smart Degradation, and <1ms loop interception with zero proxy latency.",
+  "keywords": [
+    "ai",
+    "llm",
+    "finops",
+    "openai",
+    "anthropic",
+    "vercel-ai-sdk",
+    "nextjs",
+    "guardrails",
+    "circuit-breaker",
+    "cost-control",
+    "smart-degradation",
+    "multi-tenant"
+  ],
+  "homepage": "https://www.brenducate.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/brendanjchung/brenducate.git",
+    "directory": "sdk-ts"
+  },
+  "bugs": {
+    "url": "https://github.com/brendanjchung/brenducate/issues"
+  },
+  "author": "Brendan Chung <brendan@brenducate.com>",
+  "license": "MIT",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/esm/index.d.ts",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/cjs/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "clean": "rm -rf dist",
+    "build:esm": "tsc -p tsconfig.json",
+    "build:cjs": "tsc -p tsconfig.cjs.json",
+    "build:pkg": "node -e \"const fs=require('fs');fs.writeFileSync('dist/esm/package.json',JSON.stringify({type:'module'}));fs.writeFileSync('dist/cjs/package.json',JSON.stringify({type:'commonjs'}));\"",
+    "build": "npm run clean && npm run build:esm && npm run build:cjs && npm run build:pkg",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "npm run build && node --test tests/sdk.test.mjs",
+    "prepublishOnly": "npm test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.2"
+  }
+}

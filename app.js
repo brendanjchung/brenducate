@@ -15,6 +15,7 @@ const DEMO_KEY = 'br_live_demo_key_00001';
 const appState = {
   token: localStorage.getItem(STORAGE_TOKEN_KEY) || '',
   fullApiKeyOnce: '',
+  sdkLang: 'ts',
   profile: null,
   policy: null,
   margins: null,
@@ -195,9 +196,49 @@ function renderProfile() {
   document.getElementById('sdkKeyPrefix').textContent = p.api_key_prefix;
   document.getElementById('slackWebhookInput').value = p.slack_webhook_url || '';
 
+  renderSdkSnippet();
+}
+
+function renderSdkSnippet() {
+  const p = appState.profile;
+  if (!p) return;
   const keyPlaceholder = appState.fullApiKeyOnce || p.api_key_prefix;
-  document.getElementById('sdkSnippetPre').textContent =
-`# pip install brenducate-sdk
+  const isTs = appState.sdkLang === 'ts';
+
+  const tsBtn = document.getElementById('sdkLangTsBtn');
+  const pyBtn = document.getElementById('sdkLangPyBtn');
+  if (tsBtn && pyBtn) {
+    tsBtn.className = `btn btn-xs ${isTs ? 'btn-primary' : 'btn-secondary'}`;
+    pyBtn.className = `btn btn-xs ${!isTs ? 'btn-primary' : 'btn-secondary'}`;
+  }
+
+  document.getElementById('sdkSnippetPre').textContent = isTs
+    ? `// npm install brenducate
+import { after } from "next/server";
+import { streamText, wrapLanguageModel } from "ai";
+import { openai } from "@ai-sdk/openai";
+import { Brenducate, CircuitBreaker, brenducateMiddleware } from "brenducate";
+
+const sentinel = new Brenducate({
+  apiKey: "${keyPlaceholder}",
+  // capturePrompts: false, // Uncomment for metadata-only privacy mode
+});
+
+const model = wrapLanguageModel({
+  model: openai("gpt-5"),
+  middleware: brenducateMiddleware({
+    pulse: sentinel,
+    circuitBreaker: new CircuitBreaker({ degradeAfterCostUsd: 0.25, maxCostUsd: 1.50 }),
+    resolveFallbackModel: (id) => openai(id), // Auto step-down gpt-5 -> gpt-5-mini
+  }),
+});
+
+// Scope each request by end-customer tenant_id
+const result = await sentinel.withTenant("acme_corp", () =>
+  streamText({ model, prompt: "Analyze Q3 margin drivers" })
+);
+after(() => sentinel.flush());`
+    : `# pip install brenducate-sdk
 from openai import OpenAI
 from brenducate import Brenducate, CircuitBreaker, wrap_openai
 
@@ -674,10 +715,19 @@ document.addEventListener('DOMContentLoaded', () => {
     showToast('API Key copied to clipboard', 'ok');
   });
 
+  document.getElementById('sdkLangTsBtn')?.addEventListener('click', () => {
+    appState.sdkLang = 'ts';
+    renderSdkSnippet();
+  });
+  document.getElementById('sdkLangPyBtn')?.addEventListener('click', () => {
+    appState.sdkLang = 'py';
+    renderSdkSnippet();
+  });
+
   document.getElementById('copySdkSnippetBtn').addEventListener('click', async () => {
     const txt = document.getElementById('sdkSnippetPre').textContent;
     await navigator.clipboard.writeText(txt);
-    showToast('Python SDK snippet copied', 'ok');
+    showToast(`${appState.sdkLang === 'ts' ? 'TypeScript' : 'Python'} SDK snippet copied`, 'ok');
   });
 
   document.getElementById('sendTestTraceBtn').addEventListener('click', simulateDegradedTrace);
