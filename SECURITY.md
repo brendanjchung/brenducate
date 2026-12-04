@@ -3,7 +3,7 @@
 ## Architecture & Data Handling
 
 - **Provider API Keys Stay Local:** Brenducate runs in-process inside your Python or TypeScript/Next.js application—not as an external proxy. Your OpenAI and Anthropic API keys never leave your infrastructure and are never transmitted to Brenducate.
-- **Metadata-Only Privacy Mode:** To prevent any prompts, tool outputs, or PII from leaving your servers, enable metadata-only mode via:
+- **Metadata-Only Privacy Mode:** By default, Brenducate captures truncated prompt and completion previews for trace debugging; enable metadata-only mode (capturePrompts: false) to strip all prompt/response text locally.
   - TypeScript: `new Brenducate({ capturePrompts: false })`
   - Python: `Brenducate(capture_prompts=False)`
   - Environment variable (both SDKs): `BRENDUCATE_CAPTURE_PROMPTS=false`
