@@ -30,7 +30,7 @@
 
 ## Why In-Process vs. External Gateway
 
-OpenAI and Anthropic bill your company API key—not your individual customers. Instead of routing production traffic through a third-party proxy, Brenducate wraps your existing SDK client directly inside your server:
+OpenAI and Anthropic bill your company API key, not your individual customers. Instead of routing production traffic through a third-party proxy, Brenducate wraps your existing SDK client directly inside your server:
 
 | Capability | External LLM Proxy / Gateway | Brenducate (In-Process SDK) |
 | :--- | :--- | :--- |
