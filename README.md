@@ -6,7 +6,7 @@
     <a href="https://www.brenducate.com">Website</a> &nbsp;·&nbsp;
     <a href="https://www.npmjs.com/package/brenducate">npm (<code>brenducate</code>)</a> &nbsp;·&nbsp;
     <a href="https://pypi.org/project/brenducate-sdk/">PyPI (<code>brenducate-sdk</code>)</a> &nbsp;·&nbsp;
-    <a href="./sdk-ts/LICENSE">MIT License</a>
+    <a href="./LICENSE">MIT License</a>
   </p>
 </div>
 
