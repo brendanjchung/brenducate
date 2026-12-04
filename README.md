@@ -55,7 +55,7 @@ flowchart LR
     Dash -.->|"Per-tenant policy sync"| SDK
 ```
 
-1. **Attribute every token to an end customer:** Scope any request or multi-step run with `sentinel.withTenant("acme_corp", ...)` (TS) or `with sentinel.tenant("acme_corp"):` (Python).
+1. **Attribute every token to an end customer:** Scope any request or multi-step run with `brenducate.withTenant("acme_corp", ...)` (TS) or `with brenducate.tenant("acme_corp"):` (Python).
 2. **Enforce guardrails locally in `<1ms`:** Fingerprints duplicate tool calls, tracks per-run and per-tenant spend in memory, and steps heavy runs down same-family before the next API request leaves your server.
 3. **Sync policies asynchronously:** Per-tenant caps, step-down overrides, and kill switches sync in the background—without adding latency to user-facing LLM responses.
 
@@ -73,23 +73,46 @@ npm install brenducate
 import { after } from "next/server";
 import { streamText, wrapLanguageModel } from "ai";
 import { openai } from "@ai-sdk/openai";
-import { Brenducate, CircuitBreaker, brenducateMiddleware } from "brenducate";
+import {
+  Brenducate,
+  CircuitBreaker,
+  CircuitBreakerError,
+  TenantBudgetExceededError,
+  brenducateMiddleware,
+} from "brenducate";
 
-const sentinel = new Brenducate({ apiKey: process.env.BRENDUCATE_API_KEY });
+const brenducate = new Brenducate({ apiKey: process.env.BRENDUCATE_API_KEY });
 
 const model = wrapLanguageModel({
   model: openai("gpt-5"),
   middleware: brenducateMiddleware({
-    pulse: sentinel,
-    circuitBreaker: new CircuitBreaker({ degradeAfterCostUsd: 0.25, maxCostUsd: 1.5 }),
-    resolveFallbackModel: (id) => openai(id), // Auto step-down gpt-5 -> gpt-5-mini
+    pulse: brenducate,
+    circuitBreaker: new CircuitBreaker({
+      degradeAfterCostUsd: 0.25, // Step down same-family (gpt-5 -> gpt-5-mini)
+      maxCostUsd: 1.5,           // Hard per-run cap
+      maxDuplicateCalls: 2,      // Kill duplicate tool loops in <1ms
+      killOnInfiniteLoop: true,
+    }),
+    resolveFallbackModel: (id) => openai(id),
   }),
 });
 
-const result = await sentinel.withTenant("acme_corp", () =>
-  streamText({ model, prompt: "Analyze Q3 margin drivers" })
-);
-after(() => sentinel.flush());
+try {
+  const result = await brenducate.withTenant("acme_corp", () =>
+    streamText({ model, prompt: "Analyze Q3 margin drivers" })
+  );
+  after(() => brenducate.flush());
+} catch (err) {
+  if (err instanceof TenantBudgetExceededError) {
+    // End customer crossed their daily/monthly spend cap (err.tenantId, err.costUsd)
+    return Response.json({ error: "Usage limit reached for your workspace." }, { status: 429 });
+  }
+  if (err instanceof CircuitBreakerError) {
+    // Duplicate tool loop or per-run hard cap tripped locally in <1ms (err.reason)
+    return Response.json({ error: "Agent run halted for safety. Please retry." }, { status: 500 });
+  }
+  throw err;
+}
 ```
 
 <details>
@@ -100,13 +123,17 @@ import OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
 import { Brenducate, CircuitBreaker, wrapOpenAI, wrapAnthropic } from "brenducate";
 
-const sentinel = new Brenducate({ apiKey: process.env.BRENDUCATE_API_KEY });
-const breaker = new CircuitBreaker({ degradeAfterCostUsd: 0.25, maxCostUsd: 1.5 });
+const brenducate = new Brenducate({ apiKey: process.env.BRENDUCATE_API_KEY });
+const breaker = new CircuitBreaker({
+  degradeAfterCostUsd: 0.25,
+  maxCostUsd: 1.5,
+  maxDuplicateCalls: 2,
+});
 
-const openai = wrapOpenAI(new OpenAI(), { pulse: sentinel, circuitBreaker: breaker });
-const anthropic = wrapAnthropic(new Anthropic(), { pulse: sentinel, circuitBreaker: breaker });
+const openai = wrapOpenAI(new OpenAI(), { pulse: brenducate, circuitBreaker: breaker });
+const anthropic = wrapAnthropic(new Anthropic(), { pulse: brenducate, circuitBreaker: breaker });
 
-await sentinel.withTenant("acme_corp", async () => {
+await brenducate.withTenant("acme_corp", async () => {
   await openai.chat.completions.create({
     model: "gpt-5",
     messages: [{ role: "user", content: "Summarize Q3 customer tickets" }],
@@ -125,23 +152,41 @@ pip install brenducate-sdk
 
 ```python
 from openai import OpenAI
-from brenducate import Brenducate, CircuitBreaker, wrap_openai
-
-sentinel = Brenducate(api_key="br_live_...")
-client = wrap_openai(
-    OpenAI(),
-    pulse=sentinel,
-    circuit_breaker=CircuitBreaker(degrade_after_cost_usd=0.25, max_cost_usd=1.50),
+from brenducate import (
+    Brenducate,
+    CircuitBreaker,
+    CircuitBreakerException,
+    TenantBudgetExceeded,
+    wrap_openai,
 )
 
-with sentinel.tenant("acme_corp"):
-    resp = client.chat.completions.create(
-        model="gpt-5",
-        messages=[{"role": "user", "content": "Analyze quarterly support trends"}],
-        stream=True,  # Auto-injects stream_options={"include_usage": True}
-    )
-    for chunk in resp:
-        pass
+brenducate = Brenducate(api_key="br_live_...")
+client = wrap_openai(
+    OpenAI(),
+    pulse=brenducate,
+    circuit_breaker=CircuitBreaker(
+        degrade_after_cost_usd=0.25,  # Step down same-family (gpt-5 -> gpt-5-mini)
+        max_cost_usd=1.50,            # Hard per-run cap
+        max_duplicate_calls=2,        # Kill duplicate tool loops in <1ms
+        kill_on_infinite_loop=True,
+    ),
+)
+
+try:
+    with brenducate.tenant("acme_corp"):
+        resp = client.chat.completions.create(
+            model="gpt-5",
+            messages=[{"role": "user", "content": "Analyze quarterly support trends"}],
+            stream=True,  # Auto-injects stream_options={"include_usage": True}
+        )
+        for chunk in resp:
+            pass
+except TenantBudgetExceeded as exc:
+    # End customer crossed their daily/monthly spend cap (exc.tenant_id, exc.cost_usd)
+    print(f"Tenant cap reached: {exc.reason}")
+except CircuitBreakerException as exc:
+    # Duplicate tool loop or per-run hard cap tripped locally in <1ms
+    print(f"Run halted safely: {exc.reason}")
 ```
 
 ---
@@ -178,16 +223,23 @@ See [SECURITY.md](./SECURITY.md) for full details and vulnerability reporting.
 
 ---
 
-## Automated Tests &amp; Local Development
+## Hosted Cloud or Self-Hosted
+
+- **Brenducate Cloud (Recommended — 60-second setup):** Create a workspace at [brenducate.com](https://www.brenducate.com) to get a managed margin dashboard, per-tenant policy sync, and Slack alerts with zero infra to maintain.
+- **Self-Hosted (Docker / VPC):** The FastAPI ingestion backend (`server/`) and dashboard are MIT-licensed and can be self-hosted anywhere. Run `docker compose up` (or `python3 start.py`) and point the SDK at your instance via `baseUrl` / `BRENDUCATE_BASE_URL`.
+
+---
+
+## Testing &amp; Local Development
 
 ```bash
-# Python backend & SDK E2E tests (10 tests)
+# Run Python backend & SDK end-to-end test suite
 python3 tests/test_e2e.py
 
-# TypeScript / Next.js SDK build + tests (5 tests)
+# Build & run TypeScript / Next.js SDK test suite
 cd sdk-ts && npm test
 
-# Run FastAPI backend (port 8000) & dashboard + landing page (port 3032)
+# Run FastAPI backend (port 8000) & dashboard locally (port 3032)
 python3 start.py
 ```
 
