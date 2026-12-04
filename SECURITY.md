@@ -12,6 +12,6 @@
 
 ## Reporting a Vulnerability
 
-Please **do not** report security vulnerabilities through public GitHub issues.
+**Do not** report security vulnerabilities through public GitHub issues.
 
-Instead, email **brendan@brenducate.com** directly with details and reproduction steps. You will receive a direct response from the founder within 24 hours.
+Instead, please report via email to **brendan@brenducate.com** with details and reproduction steps. You will receive a direct response from the founder within 24 hours.
