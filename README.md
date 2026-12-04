@@ -1,6 +1,13 @@
 <div align="center">
   <h1>Brenducate</h1>
   <p><strong>In-Process Per-Tenant Margin Guardrails, Same-Family Smart Degradation &amp; Sub-Millisecond Loop Interception for Python &amp; TypeScript / Next.js</strong></p>
+  <p>
+    <a href="https://www.brenducate.com/dashboard.html#sandbox"><strong>Live Sandbox (no signup)</strong></a> &nbsp;·&nbsp;
+    <a href="https://www.brenducate.com">Website</a> &nbsp;·&nbsp;
+    <a href="https://www.npmjs.com/package/brenducate">npm (<code>brenducate</code>)</a> &nbsp;·&nbsp;
+    <a href="https://pypi.org/project/brenducate-sdk/">PyPI (<code>brenducate-sdk</code>)</a> &nbsp;·&nbsp;
+    <a href="./sdk-ts/LICENSE">MIT License</a>
+  </p>
 </div>
 
 ---
@@ -72,6 +79,14 @@ with sentinel.tenant("acme_corp"):
     for chunk in resp:
         pass
 ```
+
+---
+
+## Security, Privacy &amp; Reliability
+
+- **Zero External Proxy Latency:** Wraps your OpenAI, Anthropic, or Vercel AI SDK client directly in-process. Guardrails evaluate in memory (`<1ms`); telemetry ships asynchronously in the background.
+- **Strict Fail-Open Guarantee:** If Brenducate's ingestion API is unreachable or misconfigured, your production LLM calls continue unaffected and never crash user traffic.
+- **Metadata-Only Privacy Mode:** Set `capturePrompts: false` (TS), `capture_prompts=False` (Python), or `BRENDUCATE_CAPTURE_PROMPTS=false` to strip all prompt and response bodies so only token counts, model IDs, and spend leave your server.
 
 ---
 
