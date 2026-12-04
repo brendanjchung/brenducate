@@ -5,20 +5,20 @@ services:
     build:
       context: ./server
       dockerfile: Dockerfile
-    container_name: agentpulse-api
+    container_name: brenducate-api
     ports:
       - "8000:8000"
     environment:
-      - DATABASE_URL=sqlite:///./agentpulse.db
+      - DATABASE_URL=sqlite:///./brenducate.db
       - FRONTEND_URL=http://localhost:3032
       - ENVIRONMENT=production
     volumes:
-      - agentpulse-data:/app
+      - brenducate-data:/app
     restart: unless-stopped
 
   dashboard:
     image: nginx:alpine
-    container_name: agentpulse-dashboard
+    container_name: brenducate-dashboard
     ports:
       - "3032:80"
     volumes:
@@ -26,5 +26,5 @@ services:
     restart: unless-stopped
 
 volumes:
-  agentpulse-data:
+  brenducate-data:
 

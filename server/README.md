@@ -1,4 +1,4 @@
-# AgentPulse Ops — Backend API & Telemetry Ingestion Server
+# Brenducate — Backend API & Telemetry Ingestion Server
 
 FastAPI-powered high-throughput edge telemetry ingestion, trace database, and dashboard API.
 
@@ -15,7 +15,7 @@ pip install -r requirements.txt
 uvicorn main:app --port 8000 --reload
 ```
 
-The database (`agentpulse.db`) is automatically initialized using SQLite on first run with a seeded demo API key (`ap_live_demo_key_00001`).
+The database (`brenducate.db`) is automatically initialized using SQLite on first run with a seeded demo API key (`br_live_demo_key_00001`).
 
 ## 📡 API Endpoints
 
@@ -33,7 +33,7 @@ The database (`agentpulse.db`) is automatically initialized using SQLite on firs
 ## 🚀 Production Deployment (Postgres / Render / Railway)
 
 To switch from SQLite to PostgreSQL in production:
-1. Set environment variable: `DATABASE_URL=postgresql://user:password@host:5432/agentpulse`
+1. Set environment variable: `DATABASE_URL=postgresql://user:password@host:5432/brenducate`
 2. Run with production workers:
    ```bash
    uvicorn main:app --host 0.0.0.0 --port 8000 --workers 4
