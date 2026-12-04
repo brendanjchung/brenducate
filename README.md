@@ -47,8 +47,10 @@ OpenAI and Anthropic bill your company API key—not your individual customers. 
 
 ```mermaid
 flowchart LR
-    App["Your App / Agent"] --> SDK["Brenducate SDK (In-Process)"]
-    SDK -->|"Direct call (0ms proxy)"| LLM["OpenAI / Anthropic"]
+    App["Your App / Agent"] --> SDK{"Brenducate SDK (In-Process · sub-1ms)"}
+    SDK -->|"Within budget"| Primary["OpenAI / Anthropic (GPT-5 / Sonnet)"]
+    SDK -->|"Soft cap crossed"| StepDown["Same-Family Step-Down (mini / Haiku)"]
+    SDK -->|"Duplicate loop or hard cap"| Kill["Halted Locally ($0 wasted)"]
     SDK -.->|"Async fail-open telemetry"| Dash["Brenducate Margin Dashboard"]
     Dash -.->|"Per-tenant policy sync"| SDK
 ```
