@@ -14,4 +14,4 @@
 
 **Do not** report security vulnerabilities through public GitHub issues.
 
-Instead, email **brendan@brenducate.com** directly with details and reproduction steps. You will receive a direct response from the founder within 24 hours.
+Instead, contact **brendan@brenducate.com** with details and reproduction steps. You will receive a direct response from the founder within 24 hours.
