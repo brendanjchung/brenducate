@@ -219,7 +219,7 @@ import { streamText, wrapLanguageModel } from "ai";
 import { openai } from "@ai-sdk/openai";
 import { Brenducate, CircuitBreaker, brenducateMiddleware } from "brenducate";
 
-const sentinel = new Brenducate({
+const brenducate = new Brenducate({
   apiKey: "${keyPlaceholder}",
   // capturePrompts: false, // Uncomment for metadata-only privacy mode
 });
@@ -227,33 +227,33 @@ const sentinel = new Brenducate({
 const model = wrapLanguageModel({
   model: openai("gpt-5"),
   middleware: brenducateMiddleware({
-    pulse: sentinel,
+    pulse: brenducate,
     circuitBreaker: new CircuitBreaker({ degradeAfterCostUsd: 0.25, maxCostUsd: 1.50 }),
     resolveFallbackModel: (id) => openai(id), // Auto step-down gpt-5 -> gpt-5-mini
   }),
 });
 
 // Scope each request by end-customer tenant_id
-const result = await sentinel.withTenant("acme_corp", () =>
+const result = await brenducate.withTenant("acme_corp", () =>
   streamText({ model, prompt: "Analyze Q3 margin drivers" })
 );
-after(() => sentinel.flush());`
+after(() => brenducate.flush());`
     : `# pip install brenducate-sdk
 from openai import OpenAI
 from brenducate import Brenducate, CircuitBreaker, wrap_openai
 
-sentinel = Brenducate(
+brenducate = Brenducate(
     api_key="${keyPlaceholder}",
     # capture_prompts=False,  # Uncomment for metadata-only privacy mode
 )
 client = wrap_openai(
     OpenAI(),
-    pulse=sentinel,
+    pulse=brenducate,
     circuit_breaker=CircuitBreaker(degrade_after_cost_usd=0.25, max_cost_usd=1.50),
 )
 
 # Tag requests with your end-customer ID
-with sentinel.tenant("acme_corp"):
+with brenducate.tenant("acme_corp"):
     res = client.chat.completions.create(
         model="gpt-5",
         messages=[{"role": "user", "content": "Analyze Q3 margin drivers"}],

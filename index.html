@@ -6,6 +6,15 @@
   <title>Brenducate — Stop heavy users &amp; loops from eating AI margins</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <meta name="description" content="In-process OpenAI, Anthropic & Vercel AI SDK margin guardrails for Python and TypeScript/Next.js: per-tenant spend caps, same-family Smart Degradation, and <1ms loop interception with zero proxy latency.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://www.brenducate.com/">
+  <meta property="og:title" content="Brenducate — Per-Tenant LLM Margin Guardrails &amp; &lt;1ms Loop Breakers">
+  <meta property="og:description" content="In-process OpenAI, Anthropic &amp; Vercel AI SDK wrapper with zero proxy latency. Cap spend per tenant_id, step heavy runs down same-family, and kill loops in &lt;1ms.">
+  <meta property="og:image" content="https://www.brenducate.com/docs/dashboard-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Brenducate — Per-Tenant LLM Margin Guardrails &amp; &lt;1ms Loop Breakers">
+  <meta name="twitter:description" content="In-process OpenAI, Anthropic &amp; Vercel AI SDK wrapper with zero proxy latency. Cap spend per tenant_id, step heavy runs down same-family, and kill loops in &lt;1ms.">
+  <meta name="twitter:image" content="https://www.brenducate.com/docs/dashboard-preview.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Instrument+Sans:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap" rel="stylesheet">
@@ -573,7 +582,7 @@
             <div class="mode-fix">
               <span class="label">With Brenducate</span>
               <p>Tag traffic with <code>tenant_id</code>. Automatically step that tenant down to Haiku or block excess runs without hurting anyone else.</p>
-              <code class="chip">with sentinel.tenant("acme_corp"):</code>
+              <code class="chip">with brenducate.tenant("acme_corp"):</code>
             </div>
           </article>
           <article class="mode">
@@ -682,7 +691,7 @@
               <div class="card-head"><strong>Runtime Guarantees</strong><span>Verified E2E</span></div>
               <div class="policy-row"><span class="k">Pre-call budget &amp; loop check</span><span class="v">&lt; 0.4 ms (in-memory)</span></div>
               <div class="policy-row"><span class="k">Blocking HTTP in LLM path</span><span class="v">0 ms (daemon queue)</span></div>
-              <div class="policy-row"><span class="k">AWS Lambda / Modal teardown</span><span class="v">sentinel.flush() + atexit</span></div>
+              <div class="policy-row"><span class="k">AWS Lambda / Modal teardown</span><span class="v">brenducate.flush() + atexit</span></div>
               <div class="policy-row"><span class="k">If Brenducate cloud is offline</span><span class="v ok">Fail-open (never crashes app)</span></div>
             </div>
           </div>
@@ -720,38 +729,38 @@
 <span class="t-kw">import</span> { openai } <span class="t-kw">from</span> <span class="t-str">"@ai-sdk/openai"</span>;
 <span class="t-kw">import</span> { Brenducate, CircuitBreaker, brenducateMiddleware } <span class="t-kw">from</span> <span class="t-str">"brenducate"</span>;
 
-<span class="t-kw">const</span> sentinel = <span class="t-kw">new</span> Brenducate({ apiKey: process.env.BRENDUCATE_API_KEY });
+<span class="t-kw">const</span> brenducate = <span class="t-kw">new</span> Brenducate({ apiKey: process.env.BRENDUCATE_API_KEY });
 
 <span class="t-kw">const</span> model = wrapLanguageModel({
   model: openai(<span class="t-str">"gpt-5"</span>),
   middleware: brenducateMiddleware({
-    pulse: sentinel,
+    pulse: brenducate,
     circuitBreaker: <span class="t-kw">new</span> CircuitBreaker({ degradeAfterCostUsd: <span class="t-num">0.25</span>, maxCostUsd: <span class="t-num">1.50</span> }),
     resolveFallbackModel: (id) =&gt; openai(id), <span class="t-com">// Steps down gpt-5 -&gt; gpt-5-mini</span>
   }),
 });
 
-<span class="t-kw">const</span> result = <span class="t-kw">await</span> sentinel.withTenant(<span class="t-str">"acme_corp"</span>, () =&gt;
+<span class="t-kw">const</span> result = <span class="t-kw">await</span> brenducate.withTenant(<span class="t-str">"acme_corp"</span>, () =&gt;
   streamText({ model, prompt: goal })
 );
-after(() =&gt; sentinel.flush()); <span class="t-com">// Serverless-safe flush on Vercel</span></code></pre></div>
+after(() =&gt; brenducate.flush()); <span class="t-com">// Serverless-safe flush on Vercel</span></code></pre></div>
 
 <div role="tabpanel" id="panel-oai" aria-labelledby="tab-oai" hidden><pre><code><span class="t-kw">from</span> openai <span class="t-kw">import</span> AsyncOpenAI
 <span class="t-kw">from</span> brenducate <span class="t-kw">import</span> Brenducate, CircuitBreaker, wrap_openai
 
-sentinel = Brenducate(api_key=<span class="t-str">"br_live_..."</span>)
+brenducate = Brenducate(api_key=<span class="t-str">"br_live_..."</span>)
 
 <span class="t-com"># Supports sync OpenAI &amp; AsyncOpenAI + auto-injects stream include_usage</span>
 client = wrap_openai(
     AsyncOpenAI(),
-    pulse=sentinel,
+    pulse=brenducate,
     circuit_breaker=CircuitBreaker(
         degrade_after_cost_usd=<span class="t-num">0.25</span>,  <span class="t-com"># Step down gpt-5 -> gpt-5-mini</span>
         max_cost_usd=<span class="t-num">1.50</span>,            <span class="t-com"># Hard cap kill switch</span>
     ),
 )
 
-<span class="t-kw">async with</span> sentinel.tenant(<span class="t-str">"acme_corp"</span>):
+<span class="t-kw">async with</span> brenducate.tenant(<span class="t-str">"acme_corp"</span>):
     stream = <span class="t-kw">await</span> client.chat.completions.create(
         model=<span class="t-str">"gpt-5"</span>,
         messages=[{<span class="t-str">"role"</span>: <span class="t-str">"user"</span>, <span class="t-str">"content"</span>: goal}],
@@ -763,15 +772,15 @@ client = wrap_openai(
 <div role="tabpanel" id="panel-ant" aria-labelledby="tab-ant" hidden><pre><code><span class="t-kw">from</span> anthropic <span class="t-kw">import</span> Anthropic
 <span class="t-kw">from</span> brenducate <span class="t-kw">import</span> Brenducate, CircuitBreaker, wrap_anthropic
 
-sentinel = Brenducate(api_key=<span class="t-str">"br_live_..."</span>)
+brenducate = Brenducate(api_key=<span class="t-str">"br_live_..."</span>)
 client = wrap_anthropic(
     Anthropic(),
-    pulse=sentinel,
+    pulse=brenducate,
     circuit_breaker=CircuitBreaker(degrade_after_cost_usd=<span class="t-num">0.25</span>),
 )
 
 <span class="t-com"># Automatically tracks cache_read / cache_write buckets &amp; .stream()</span>
-<span class="t-kw">with</span> sentinel.tenant(<span class="t-str">"acme_corp"</span>):
+<span class="t-kw">with</span> brenducate.tenant(<span class="t-str">"acme_corp"</span>):
     <span class="t-kw">with</span> client.messages.stream(
         model=<span class="t-str">"claude-sonnet-4-5-20250929"</span>,
         max_tokens=<span class="t-num">1024</span>,
@@ -779,7 +788,7 @@ client = wrap_anthropic(
     ) <span class="t-kw">as</span> stream:
         <span class="t-kw">for</span> text <span class="t-kw">in</span> stream.text_stream:
             <span class="t-kw">pass</span>
-sentinel.flush()  <span class="t-com"># Safe for AWS Lambda &amp; Modal exit</span></code></pre></div>
+brenducate.flush()  <span class="t-com"># Safe for AWS Lambda &amp; Modal exit</span></code></pre></div>
           </div>
         </div>
 
@@ -859,7 +868,7 @@ sentinel.flush()  <span class="t-com"># Safe for AWS Lambda &amp; Modal exit</sp
           </details>
           <details name="faq">
             <summary>Will telemetry be lost in Vercel, AWS Lambda, or Modal serverless functions?</summary>
-            <p>No. Alongside our non-blocking background batch queue, Brenducate provides explicit <code>await sentinel.flush()</code> for Next.js <code>after()</code> / Vercel <code>waitUntil()</code> and <code>atexit</code> + <code>sentinel.flush()</code> in Python for AWS Lambda and Modal.</p>
+            <p>No. Alongside our non-blocking background batch queue, Brenducate provides explicit <code>await brenducate.flush()</code> for Next.js <code>after()</code> / Vercel <code>waitUntil()</code> and <code>atexit</code> + <code>brenducate.flush()</code> in Python for AWS Lambda and Modal.</p>
           </details>
           <details name="faq">
             <summary>Does wrapping <code>OpenAI</code> or <code>Anthropic</code> add request latency?</summary>
