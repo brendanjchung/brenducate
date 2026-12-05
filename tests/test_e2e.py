@@ -1047,6 +1047,32 @@ class TestBrenducateE2E(unittest.TestCase):
         )
         self.assertEqual(r_fourth_after.status_code, 202)
 
+    def test_11_demo_sandbox_auto_seeds_fresh_24h_data_idempotently(self):
+        """Verify public Demo Sandbox always displays fresh 24h KPIs and never double-seeds."""
+        demo_headers = {"Authorization": "Bearer br_live_demo_key_00001"}
+
+        r1 = self.client.get("/v1/dashboard/margins", headers=demo_headers)
+        self.assertEqual(r1.status_code, 200)
+        d1 = r1.json()
+        self.assertGreater(d1["total_spend_24h_usd"], 25.0)
+        self.assertGreater(d1["net_margin_saved_30d_usd"], 25.0)
+        self.assertGreaterEqual(d1["degraded_calls_24h"], 2)
+        self.assertGreaterEqual(d1["killed_runs_24h"], 1)
+        self.assertGreaterEqual(len(d1["top_tenants"]), 4)
+
+        # Second call on the same UTC day must be 100% idempotent
+        r2 = self.client.get("/v1/dashboard/margins", headers=demo_headers)
+        self.assertEqual(r2.status_code, 200)
+        d2 = r2.json()
+        self.assertEqual(d1["total_runs_24h"], d2["total_runs_24h"])
+        self.assertEqual(d1["total_spend_24h_usd"], d2["total_spend_24h_usd"])
+
+        # Traces and alerts are populated too
+        traces = self.client.get("/v1/telemetry/traces", headers=demo_headers).json()
+        alerts = self.client.get("/v1/alerts", headers=demo_headers).json()
+        self.assertGreaterEqual(len(traces), 4)
+        self.assertGreaterEqual(len(alerts), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

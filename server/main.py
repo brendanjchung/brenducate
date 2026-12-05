@@ -24,6 +24,7 @@ Core Routes:
 
 import json
 import os
+import threading
 import uuid
 import secrets
 from urllib.parse import urlencode, urlparse, urlunparse, parse_qsl
@@ -657,6 +658,138 @@ def ingest_trace_batch(
 
 # ── Dashboard Queries (Traces, Tenant Margins, Alerts) ───────────────────────
 
+_demo_seed_lock = threading.Lock()
+
+
+def _ensure_fresh_demo_sandbox(db: Session, acc: Account) -> None:
+    """Keep the public Demo Sandbox alive with fresh 24h telemetry every UTC day."""
+    if acc.id != "acc_demo_sandbox":
+        return
+    today = _today_utc()
+    has_today = (
+        db.query(TenantUsageRollup.id)
+        .filter(
+            TenantUsageRollup.account_id == "acc_demo_sandbox",
+            TenantUsageRollup.period_date == today,
+        )
+        .first()
+    )
+    if has_today:
+        return
+
+    with _demo_seed_lock:
+        # Re-check inside lock to avoid concurrent double-seeding on parallel dashboard fetches
+        has_today = (
+            db.query(TenantUsageRollup.id)
+            .filter(
+                TenantUsageRollup.account_id == "acc_demo_sandbox",
+                TenantUsageRollup.period_date == today,
+            )
+            .first()
+        )
+        if has_today:
+            return
+
+        policy = _get_or_create_policy(db, acc.id)
+        bg = BackgroundTasks()
+        showcase_runs = [
+            IngestTraceRequest(
+                tenant_id="hyperion_ai",
+                agent_id="contract-reviewer",
+                original_model="claude-sonnet-4-5",
+                executed_model="claude-haiku-4-5",
+                was_degraded=True,
+                prompt="Review enterprise MSA indemnity & liability clauses",
+                status="DEGRADED",
+                input_tokens=48200,
+                cached_input_tokens=31000,
+                output_tokens=6400,
+                cost_usd=18.42,
+                estimated_savings_usd=14.85,
+                latency_ms=2140,
+                hops=9,
+                circuit_tripped=False,
+                guardrail_reason="Daily soft cap crossed ($15.00); stepped down Sonnet 4.5 -> Haiku 4.5 sticky",
+                steps=[
+                    {"step_index": 1, "step_type": "tool", "title": "Anthropic (claude-sonnet-4-5)", "content": "Extracted 14 indemnity clauses with prompt cache hit (31k tokens)."},
+                    {"step_index": 2, "step_type": "degrade", "title": "Smart Degradation Activated", "content": "Tenant daily soft cap crossed. Stepped down Sonnet 4.5 -> claude-haiku-4-5 sticky."},
+                    {"step_index": 3, "step_type": "final", "title": "Anthropic (claude-haiku-4-5)", "content": "Generated structured redline summary; saved $14.85."},
+                ],
+            ),
+            IngestTraceRequest(
+                tenant_id="globex_inc",
+                agent_id="sql-analyst",
+                original_model="gpt-5",
+                executed_model="gpt-5",
+                was_degraded=False,
+                prompt="Query Q4 net revenue retention across billing tables",
+                status="CIRCUIT_KILLED",
+                input_tokens=24100,
+                cached_input_tokens=11200,
+                output_tokens=3100,
+                cost_usd=6.84,
+                estimated_savings_usd=11.40,
+                latency_ms=980,
+                hops=4,
+                circuit_tripped=True,
+                guardrail_reason="Duplicate tool loop killed in 0.4ms (query_warehouse repeated 3x)",
+                steps=[
+                    {"step_index": 1, "step_type": "tool", "title": "OpenAI (gpt-5)", "content": "Called query_warehouse(cohort='Q4') -> schema timeout."},
+                    {"step_index": 2, "step_type": "tool", "title": "Loop Breaker Triggered (<1ms)", "content": "Duplicate tool fingerprint halted locally before burning $11.40+."},
+                ],
+            ),
+            IngestTraceRequest(
+                tenant_id="acme_corp",
+                agent_id="support-triage",
+                original_model="gpt-5",
+                executed_model="gpt-5-mini",
+                was_degraded=True,
+                prompt="Resolve multi-invoice billing dispute and refund calculation",
+                status="DEGRADED",
+                input_tokens=19800,
+                cached_input_tokens=9400,
+                output_tokens=2900,
+                cost_usd=4.18,
+                estimated_savings_usd=5.92,
+                latency_ms=1420,
+                hops=5,
+                circuit_tripped=False,
+                guardrail_reason="Run crossed $0.25 soft cap; stepped down GPT-5 -> GPT-5-mini",
+                steps=[
+                    {"step_index": 1, "step_type": "tool", "title": "OpenAI (gpt-5)", "content": "Verified Stripe invoice ledger for acme_corp."},
+                    {"step_index": 2, "step_type": "degrade", "title": "Smart Degradation Activated", "content": "Stepped down GPT-5 -> gpt-5-mini preserving tool schemas."},
+                    {"step_index": 3, "step_type": "final", "title": "OpenAI (gpt-5-mini)", "content": "Drafted customer reply; saved $5.92."},
+                ],
+            ),
+            IngestTraceRequest(
+                tenant_id="northstar_ops",
+                agent_id="order-entry",
+                original_model="claude-sonnet-4-5",
+                executed_model="claude-sonnet-4-5",
+                was_degraded=False,
+                prompt="Parse incoming purchase order PDF and sync line items to ERP",
+                status="COMPLETED",
+                input_tokens=8400,
+                cached_input_tokens=4100,
+                output_tokens=1200,
+                cost_usd=1.24,
+                estimated_savings_usd=0.0,
+                latency_ms=1180,
+                hops=2,
+                circuit_tripped=False,
+                steps=[
+                    {"step_index": 1, "step_type": "final", "title": "Anthropic (claude-sonnet-4-5)", "content": "Validated 12 SKU line items and synced ERP order cleanly."},
+                ],
+            ),
+        ]
+        try:
+            for item in showcase_runs:
+                _persist_single_trace(db, acc, policy, item, bg)
+            db.commit()
+        except Exception:
+            db.rollback()
+
+
 @app.get("/v1/telemetry/traces", response_model=List[TraceOut])
 def list_traces(
     limit: int = 50,
@@ -666,6 +799,7 @@ def list_traces(
     acc: Account = Depends(get_current_account),
     db: Session = Depends(get_db),
 ):
+    _ensure_fresh_demo_sandbox(db, acc)
     q = db.query(Trace).filter(Trace.account_id == acc.id)
     if tenant_id:
         q = q.filter(Trace.tenant_id == tenant_id)
@@ -719,6 +853,7 @@ def get_dashboard_margins(
     db: Session = Depends(get_db),
 ):
     """Aggregate margin savings, burn across tenants, and interception metrics."""
+    _ensure_fresh_demo_sandbox(db, acc)
     now = datetime.now(timezone.utc)
     cutoff_24h = now - timedelta(hours=24)
     cutoff_30d_date = (now - timedelta(days=30)).strftime("%Y-%m-%d")
@@ -816,6 +951,7 @@ def list_alerts(
     acc: Account = Depends(get_current_account),
     db: Session = Depends(get_db),
 ):
+    _ensure_fresh_demo_sandbox(db, acc)
     return (
         db.query(Alert)
         .filter(Alert.account_id == acc.id, Alert.resolved == resolved)
