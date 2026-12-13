@@ -50,7 +50,7 @@ flowchart LR
     App["Your App / Agent"] --> SDK{"Brenducate SDK (In-Process · sub-1ms)"}
     SDK -->|"Within budget"| Primary["OpenAI / Anthropic (GPT-5 / Sonnet)"]
     SDK -->|"Soft cap crossed"| StepDown["Same-Family Step-Down (mini / Haiku)"]
-    SDK -->|"Duplicate loop or hard cap"| Kill["Halted Locally ($0 wasted)"]
+    SDK -->|"Duplicate loop or hard cap"| Kill["Halted Locally (blocks further calls)"]
     SDK -.->|"Async fail-open telemetry"| Dash["Brenducate Cloud"]
     Dash -.->|"Per-tenant policy sync"| SDK
 ```
@@ -227,7 +227,8 @@ except CircuitBreakerException as exc:
 
 - **Zero External Proxy Latency:** Guardrails run in-process (`<1ms`); telemetry ships asynchronously in the background.
 - **Strict Fail-Open Guarantee:** If Brenducate Cloud is unreachable or misconfigured, your production LLM calls continue unaffected.
-- **Metadata-Only Privacy Mode:** Set `capturePrompts: false` (TS), `capture_prompts=False` (Python), or `BRENDUCATE_CAPTURE_PROMPTS=false` to strip all prompt and response text locally so only `tenant_id`, model IDs, token counts, latency, and spend leave your server.
+- **Metadata-Only Privacy Mode:** Set `capturePrompts: false` (TS), `capture_prompts=False` (Python), or `BRENDUCATE_CAPTURE_PROMPTS=false` to strip all prompt, response, and tool-argument text locally so only `tenant_id`, model IDs, token counts, latency, and spend leave your server.
+- **Enforcement Semantics (Design Tradeoffs):** Spend is metered from provider `usage` after each completed LLM turn—so a single in-flight request can cross a configured cap, and Brenducate immediately halts or degrades all subsequent calls in `<1ms`. Across serverless/multi-worker fleets, Cloud policy snapshots sync asynchronously rather than adding a synchronous DB round-trip to every LLM request, trading strict penny-level atomicity for `0ms` proxy latency and fail-open reliability.
 
 See [SECURITY.md](./SECURITY.md) for full details and vulnerability reporting.
 
