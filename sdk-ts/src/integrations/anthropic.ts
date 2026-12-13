@@ -22,6 +22,10 @@ import {
   calculateDegradationSavings,
   extractAnthropicUsage,
 } from "../pricing.js";
+import {
+  formatToolCallSignature,
+  ToolCallDescriptor,
+} from "../toolFingerprint.js";
 
 export interface WrapAnthropicOptions {
   /** Brenducate instance. Omit to run 100% locally/offline with zero network calls. */
@@ -86,6 +90,21 @@ function extractAnthropicPreview(response: unknown): string {
       .slice(0, 300);
   }
   return "";
+}
+
+function extractAnthropicToolCalls(response: unknown): ToolCallDescriptor[] {
+  if (!response || typeof response !== "object") return [];
+  const content = (response as Record<string, unknown>).content;
+  if (!Array.isArray(content)) return [];
+  const calls: ToolCallDescriptor[] = [];
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    const b = block as Record<string, unknown>;
+    if (b.type === "tool_use" && typeof b.name === "string") {
+      calls.push({ name: b.name, args: b.input ?? {} });
+    }
+  }
+  return calls;
 }
 
 interface PreparedAnthropicCall {
@@ -212,6 +231,7 @@ function recordAnthropicResult(params: {
   usageObj: unknown;
   latencyMs: number;
   ctx?: TraceContext;
+  toolCalls?: ToolCallDescriptor[];
 }): void {
   const usage = extractAnthropicUsage(params.usageObj);
   const cost = calculateCost(params.executedModel, usage);
@@ -226,6 +246,10 @@ function recordAnthropicResult(params: {
   const stepDetail = !params.pulse.capturePrompts
     ? "[redacted: metadata-only mode]"
     : `Prompt: ${safePrompt.slice(0, 120)}\nResponse: ${safeContent.slice(0, 120)}`;
+  const toolCallStr = formatToolCallSignature(
+    params.toolCalls ?? [],
+    params.pulse.capturePrompts
+  );
 
   if (params.ctx) {
     const { ctx } = params;
@@ -242,7 +266,7 @@ function recordAnthropicResult(params: {
       reasoningTokens: 0,
       costUsd: cost,
       savedCostUsd: savings,
-      toolCallStr: `messages.create(model='${params.executedModel}')`,
+      toolCallStr,
       stepType: params.wasDegraded ? "degrade" : "tool",
       title: `Anthropic (${params.executedModel})${params.wasDegraded ? " [Degraded]" : ""}`,
       content: stepDetail,
@@ -287,7 +311,11 @@ function recordAnthropicResult(params: {
 
 function wrapAnthropicEventStream(
   rawStream: AsyncIterable<unknown>,
-  onComplete: (usageObj: Record<string, number>, preview: string) => void
+  onComplete: (
+    usageObj: Record<string, number>,
+    preview: string,
+    toolCalls: ToolCallDescriptor[]
+  ) => void
 ): AsyncIterable<unknown> {
   const usage: Record<string, number> = {
     input_tokens: 0,
@@ -296,13 +324,28 @@ function wrapAnthropicEventStream(
     output_tokens: 0,
   };
   const textChunks: string[] = [];
+  const toolBlocks = new Map<
+    number,
+    { name: string; partialJson: string; initialInput?: unknown }
+  >();
   let recorded = false;
 
   const finalize = () => {
     if (recorded) return;
     recorded = true;
+    const collected: ToolCallDescriptor[] = [];
+    const sortedIndices = Array.from(toolBlocks.keys()).sort((a, b) => a - b);
+    for (const idx of sortedIndices) {
+      const blk = toolBlocks.get(idx);
+      if (blk && blk.name) {
+        collected.push({
+          name: blk.name,
+          args: blk.partialJson.length > 0 ? blk.partialJson : (blk.initialInput ?? {}),
+        });
+      }
+    }
     try {
-      onComplete(usage, textChunks.join("").slice(0, 300));
+      onComplete(usage, textChunks.join("").slice(0, 300), collected);
     } catch (err) {
       if (err instanceof CircuitBreakerError) throw err;
     }
@@ -340,13 +383,36 @@ function wrapAnthropicEventStream(
                 usage.output_tokens = Number(u.output_tokens);
               }
             } else if (
+              ev.type === "content_block_start" &&
+              ev.content_block &&
+              typeof ev.content_block === "object"
+            ) {
+              const cb = ev.content_block as Record<string, unknown>;
+              if (cb.type === "tool_use" && typeof cb.name === "string") {
+                const idx = typeof ev.index === "number" ? ev.index : toolBlocks.size;
+                toolBlocks.set(idx, {
+                  name: cb.name,
+                  partialJson: "",
+                  initialInput: cb.input,
+                });
+              }
+            } else if (
               ev.type === "content_block_delta" &&
               ev.delta &&
               typeof ev.delta === "object"
             ) {
-              const text = (ev.delta as Record<string, unknown>).text;
-              if (typeof text === "string" && textChunks.length < 40) {
-                textChunks.push(text);
+              const delta = ev.delta as Record<string, unknown>;
+              if (typeof delta.text === "string" && textChunks.length < 40) {
+                textChunks.push(delta.text);
+              } else if (
+                delta.type === "input_json_delta" &&
+                typeof delta.partial_json === "string"
+              ) {
+                const idx = typeof ev.index === "number" ? ev.index : toolBlocks.size - 1;
+                const existing = toolBlocks.get(idx);
+                if (existing) {
+                  existing.partialJson += delta.partial_json;
+                }
               }
             }
           }
@@ -446,7 +512,7 @@ export function wrapAnthropic<T extends Record<string, any>>(
         response &&
         typeof response[Symbol.asyncIterator] === "function"
       ) {
-        return wrapAnthropicEventStream(response, (usageObj, preview) => {
+        return wrapAnthropicEventStream(response, (usageObj, preview, toolCalls) => {
           recordAnthropicResult({
             pulse,
             agentId,
@@ -459,6 +525,7 @@ export function wrapAnthropic<T extends Record<string, any>>(
             usageObj,
             latencyMs: Math.max(0, Date.now() - startMs),
             ctx: prepared.ctx,
+            toolCalls,
           });
         });
       }
@@ -476,6 +543,7 @@ export function wrapAnthropic<T extends Record<string, any>>(
           usageObj: (response as Record<string, unknown>)?.usage,
           latencyMs: Math.max(0, Date.now() - startMs),
           ctx: prepared.ctx,
+          toolCalls: extractAnthropicToolCalls(response),
         });
       } catch (err) {
         if (err instanceof CircuitBreakerError) throw err;
@@ -537,6 +605,7 @@ export function wrapAnthropic<T extends Record<string, any>>(
             usageObj: (finalMsg as Record<string, unknown>)?.usage,
             latencyMs: Math.max(0, Date.now() - startMs),
             ctx: prepared.ctx,
+            toolCalls: extractAnthropicToolCalls(finalMsg),
           });
         } catch (err) {
           if (err instanceof CircuitBreakerError) throw err;

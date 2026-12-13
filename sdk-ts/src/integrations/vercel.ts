@@ -20,6 +20,10 @@ import {
   calculateDegradationSavings,
   extractVercelUsage,
 } from "../pricing.js";
+import {
+  formatToolCallSignature,
+  ToolCallDescriptor,
+} from "../toolFingerprint.js";
 
 export interface VercelLanguageModelLike {
   modelId: string;
@@ -66,6 +70,45 @@ function extractVercelPrompt(params: Record<string, unknown>): string {
     return String(content ?? "").slice(0, 500);
   }
   return "";
+}
+
+function extractVercelToolCalls(result: unknown): ToolCallDescriptor[] {
+  if (!result || typeof result !== "object") return [];
+  const r = result as Record<string, unknown>;
+  const calls: ToolCallDescriptor[] = [];
+
+  if (Array.isArray(r.toolCalls) && r.toolCalls.length > 0) {
+    for (const tc of r.toolCalls) {
+      if (!tc || typeof tc !== "object") continue;
+      const obj = tc as Record<string, unknown>;
+      const name = String(obj.toolName ?? obj.name ?? "").trim();
+      if (name) {
+        calls.push({
+          name,
+          args: obj.input !== undefined ? obj.input : (obj.args ?? {}),
+        });
+      }
+    }
+    return calls;
+  }
+
+  if (Array.isArray(r.content)) {
+    for (const part of r.content) {
+      if (!part || typeof part !== "object") continue;
+      const obj = part as Record<string, unknown>;
+      if (obj.type === "tool-call") {
+        const name = String(obj.toolName ?? obj.name ?? "").trim();
+        if (name) {
+          calls.push({
+            name,
+            args: obj.input !== undefined ? obj.input : (obj.args ?? {}),
+          });
+        }
+      }
+    }
+  }
+
+  return calls;
 }
 
 interface VercelDecision {
@@ -199,6 +242,7 @@ function recordVercelResult(params: {
   providerMetadata?: Record<string, unknown>;
   latencyMs: number;
   ctx?: TraceContext;
+  toolCalls?: ToolCallDescriptor[];
 }): void {
   const usage = extractVercelUsage(
     params.usageObj,
@@ -217,6 +261,10 @@ function recordVercelResult(params: {
   const stepDetail = !params.pulse.capturePrompts
     ? "[redacted: metadata-only mode]"
     : `Prompt: ${safePrompt.slice(0, 120)}\nResponse: ${safeContent.slice(0, 120)}`;
+  const toolCallStr = formatToolCallSignature(
+    params.toolCalls ?? [],
+    params.pulse.capturePrompts
+  );
 
   if (params.ctx) {
     const { ctx } = params;
@@ -233,7 +281,7 @@ function recordVercelResult(params: {
       reasoningTokens: usage.reasoningTokens,
       costUsd: cost,
       savedCostUsd: savings,
-      toolCallStr: `vercel.ai(model='${params.executedModel}')`,
+      toolCallStr,
       stepType: params.wasDegraded ? "degrade" : "tool",
       title: `Vercel AI (${params.executedModel})${params.wasDegraded ? " [Degraded]" : ""}`,
       content: stepDetail,
@@ -379,6 +427,7 @@ export function brenducateMiddleware(options: BrenducateVercelOptions = {}) {
           providerMetadata: result?.providerMetadata,
           latencyMs: Math.max(0, Date.now() - startMs),
           ctx: decision.ctx,
+          toolCalls: extractVercelToolCalls(result),
         });
       } catch (err) {
         if (err instanceof CircuitBreakerError) throw err;
@@ -420,6 +469,9 @@ export function brenducateMiddleware(options: BrenducateVercelOptions = {}) {
       let finalUsage: unknown = null;
       let providerMeta: Record<string, unknown> | undefined = undefined;
       const textChunks: string[] = [];
+      const streamToolCalls: ToolCallDescriptor[] = [];
+      const seenToolIds = new Set<string>();
+      const inputBlocks = new Map<string, { name: string; args: string }>();
 
       const transform = new TransformStream<Record<string, unknown>, Record<string, unknown>>({
         transform(chunk, controller) {
@@ -428,6 +480,28 @@ export function brenducateMiddleware(options: BrenducateVercelOptions = {}) {
               const t = chunk.textDelta ?? chunk.delta;
               if (typeof t === "string" && textChunks.length < 40) {
                 textChunks.push(t);
+              }
+            } else if (chunk.type === "tool-call") {
+              const name = String(chunk.toolName ?? chunk.name ?? "").trim();
+              const id = String(chunk.toolCallId ?? chunk.id ?? "");
+              if (id) seenToolIds.add(id);
+              if (name) {
+                streamToolCalls.push({
+                  name,
+                  args: chunk.input !== undefined ? chunk.input : (chunk.args ?? {}),
+                });
+              }
+            } else if (chunk.type === "tool-input-start") {
+              const id = String(chunk.id ?? chunk.toolCallId ?? "");
+              const name = String(chunk.toolName ?? chunk.name ?? "").trim();
+              if (id && name) {
+                inputBlocks.set(id, { name, args: "" });
+              }
+            } else if (chunk.type === "tool-input-delta") {
+              const id = String(chunk.id ?? chunk.toolCallId ?? "");
+              const blk = inputBlocks.get(id);
+              if (blk && typeof chunk.delta === "string") {
+                blk.args += chunk.delta;
               }
             } else if (chunk.type === "finish") {
               if (chunk.usage) finalUsage = chunk.usage;
@@ -439,6 +513,11 @@ export function brenducateMiddleware(options: BrenducateVercelOptions = {}) {
           controller.enqueue(chunk);
         },
         flush() {
+          for (const [id, blk] of inputBlocks.entries()) {
+            if (!seenToolIds.has(id) && blk.name) {
+              streamToolCalls.push({ name: blk.name, args: blk.args });
+            }
+          }
           try {
             recordVercelResult({
               pulse,
@@ -453,9 +532,11 @@ export function brenducateMiddleware(options: BrenducateVercelOptions = {}) {
               providerMetadata: providerMeta,
               latencyMs: Math.max(0, Date.now() - startMs),
               ctx: decision.ctx,
+              toolCalls: streamToolCalls,
             });
-          } catch {
-            // Streams must not crash consumer teardown on telemetry errors
+          } catch (err) {
+            if (err instanceof CircuitBreakerError) throw err;
+            // Streams must not crash consumer teardown on non-breaker telemetry errors
           }
         },
       });

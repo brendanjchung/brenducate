@@ -22,6 +22,10 @@ import {
   calculateDegradationSavings,
   extractOpenAIUsage,
 } from "../pricing.js";
+import {
+  formatToolCallSignature,
+  ToolCallDescriptor,
+} from "../toolFingerprint.js";
 
 export interface WrapOpenAIOptions {
   /** Brenducate instance. Omit to run 100% locally/offline with zero network calls. */
@@ -111,6 +115,54 @@ function extractResponsePreview(response: unknown): string {
     return r.output_text.slice(0, 300);
   }
   return "";
+}
+
+function extractOpenAIToolCalls(response: unknown): ToolCallDescriptor[] {
+  if (!response || typeof response !== "object") return [];
+  const r = response as Record<string, unknown>;
+  const calls: ToolCallDescriptor[] = [];
+
+  // Chat Completions: choices[0].message.tool_calls / legacy function_call
+  if (Array.isArray(r.choices) && r.choices.length > 0) {
+    const msg = (r.choices[0] as Record<string, unknown>)?.message as
+      | Record<string, unknown>
+      | undefined;
+    if (msg && Array.isArray(msg.tool_calls)) {
+      for (const tc of msg.tool_calls) {
+        if (!tc || typeof tc !== "object") continue;
+        const item = tc as Record<string, unknown>;
+        const fn = item.function as Record<string, unknown> | undefined;
+        if (fn && typeof fn.name === "string") {
+          calls.push({ name: fn.name, args: fn.arguments ?? "" });
+          continue;
+        }
+        const custom = item.custom as Record<string, unknown> | undefined;
+        if (custom && typeof custom.name === "string") {
+          calls.push({ name: custom.name, args: custom.input ?? "" });
+        }
+      }
+    } else if (msg && msg.function_call && typeof msg.function_call === "object") {
+      const fn = msg.function_call as Record<string, unknown>;
+      if (typeof fn.name === "string") {
+        calls.push({ name: fn.name, args: fn.arguments ?? "" });
+      }
+    }
+  }
+
+  // Responses API: output items with type === "function_call" or "custom_tool_call"
+  if (Array.isArray(r.output)) {
+    for (const item of r.output) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      if (obj.type === "function_call" && typeof obj.name === "string") {
+        calls.push({ name: obj.name, args: obj.arguments ?? "" });
+      } else if (obj.type === "custom_tool_call" && typeof obj.name === "string") {
+        calls.push({ name: obj.name, args: obj.input ?? "" });
+      }
+    }
+  }
+
+  return calls;
 }
 
 interface PreparedOpenAICall {
@@ -251,6 +303,7 @@ function recordOpenAIResult(params: {
   latencyMs: number;
   ctx?: TraceContext;
   apiLabel: string;
+  toolCalls?: ToolCallDescriptor[];
 }): void {
   const usage = extractOpenAIUsage(params.usageObj);
   const cost = calculateCost(params.executedModel, usage);
@@ -265,6 +318,10 @@ function recordOpenAIResult(params: {
   const stepDetail = !params.pulse.capturePrompts
     ? "[redacted: metadata-only mode]"
     : `Prompt: ${safePrompt.slice(0, 120)}\nResponse: ${safeContent.slice(0, 120)}`;
+  const toolCallStr = formatToolCallSignature(
+    params.toolCalls ?? [],
+    params.pulse.capturePrompts
+  );
 
   if (params.ctx) {
     const { ctx } = params;
@@ -281,7 +338,7 @@ function recordOpenAIResult(params: {
       reasoningTokens: usage.reasoningTokens,
       costUsd: cost,
       savedCostUsd: savings,
-      toolCallStr: `${params.apiLabel}(model='${params.executedModel}')`,
+      toolCallStr,
       stepType: params.wasDegraded ? "degrade" : "tool",
       title: `OpenAI (${params.executedModel})${params.wasDegraded ? " [Degraded]" : ""}`,
       content: stepDetail,
@@ -327,17 +384,38 @@ function recordOpenAIResult(params: {
 
 function wrapAsyncStream(
   rawStream: AsyncIterable<unknown>,
-  onComplete: (usageObj: unknown, preview: string) => void
+  onComplete: (
+    usageObj: unknown,
+    preview: string,
+    toolCalls: ToolCallDescriptor[]
+  ) => void
 ): AsyncIterable<unknown> {
   let capturedUsage: unknown = null;
   const textChunks: string[] = [];
+  const deltaToolCalls = new Map<number, { name: string; args: string }>();
+  let responseToolCalls: ToolCallDescriptor[] = [];
+  const itemDoneToolCalls: ToolCallDescriptor[] = [];
   let recorded = false;
 
   const finalize = () => {
     if (recorded) return;
     recorded = true;
+    const collected: ToolCallDescriptor[] = [];
+    if (deltaToolCalls.size > 0) {
+      const sortedKeys = Array.from(deltaToolCalls.keys()).sort((a, b) => a - b);
+      for (const idx of sortedKeys) {
+        const entry = deltaToolCalls.get(idx);
+        if (entry && entry.name) {
+          collected.push({ name: entry.name, args: entry.args });
+        }
+      }
+    } else if (responseToolCalls.length > 0) {
+      collected.push(...responseToolCalls);
+    } else if (itemDoneToolCalls.length > 0) {
+      collected.push(...itemDoneToolCalls);
+    }
     try {
-      onComplete(capturedUsage, textChunks.join("").slice(0, 300));
+      onComplete(capturedUsage, textChunks.join("").slice(0, 300), collected);
     } catch (err) {
       if (err instanceof CircuitBreakerError) throw err;
     }
@@ -357,8 +435,24 @@ function wrapAsyncStream(
           if (chunk && typeof chunk === "object") {
             if (chunk.usage) capturedUsage = chunk.usage;
             if (chunk.response && typeof chunk.response === "object") {
-              const respUsage = (chunk.response as Record<string, unknown>).usage;
-              if (respUsage) capturedUsage = respUsage;
+              const respObj = chunk.response as Record<string, unknown>;
+              if (respObj.usage) capturedUsage = respObj.usage;
+              if (chunk.type === "response.completed") {
+                const extracted = extractOpenAIToolCalls(respObj);
+                if (extracted.length > 0) responseToolCalls = extracted;
+              }
+            }
+            if (
+              chunk.type === "response.output_item.done" &&
+              chunk.item &&
+              typeof chunk.item === "object"
+            ) {
+              const item = chunk.item as Record<string, unknown>;
+              if (item.type === "function_call" && typeof item.name === "string") {
+                itemDoneToolCalls.push({ name: item.name, args: item.arguments ?? "" });
+              } else if (item.type === "custom_tool_call" && typeof item.name === "string") {
+                itemDoneToolCalls.push({ name: item.name, args: item.input ?? "" });
+              }
             }
             if (Array.isArray(chunk.choices) && chunk.choices.length > 0) {
               const delta = (chunk.choices[0] as Record<string, unknown>)?.delta as
@@ -366,6 +460,20 @@ function wrapAsyncStream(
                 | undefined;
               if (typeof delta?.content === "string" && textChunks.length < 40) {
                 textChunks.push(delta.content);
+              }
+              if (Array.isArray(delta?.tool_calls)) {
+                for (const rawTc of delta.tool_calls) {
+                  if (!rawTc || typeof rawTc !== "object") continue;
+                  const tc = rawTc as Record<string, unknown>;
+                  const idx = typeof tc.index === "number" ? tc.index : deltaToolCalls.size;
+                  const existing = deltaToolCalls.get(idx) ?? { name: "", args: "" };
+                  const fn = tc.function as Record<string, unknown> | undefined;
+                  if (fn) {
+                    if (typeof fn.name === "string") existing.name += fn.name;
+                    if (typeof fn.arguments === "string") existing.args += fn.arguments;
+                  }
+                  deltaToolCalls.set(idx, existing);
+                }
               }
             } else if (typeof chunk.delta === "string" && textChunks.length < 40) {
               textChunks.push(chunk.delta);
@@ -465,7 +573,7 @@ export function wrapOpenAI<T extends Record<string, any>>(
         response &&
         typeof response[Symbol.asyncIterator] === "function"
       ) {
-        return wrapAsyncStream(response, (usageObj, preview) => {
+        return wrapAsyncStream(response, (usageObj, preview, toolCalls) => {
           recordOpenAIResult({
             pulse,
             agentId,
@@ -479,6 +587,7 @@ export function wrapOpenAI<T extends Record<string, any>>(
             latencyMs: Math.max(0, Date.now() - startMs),
             ctx: prepared.ctx,
             apiLabel,
+            toolCalls,
           });
         });
       }
@@ -497,6 +606,7 @@ export function wrapOpenAI<T extends Record<string, any>>(
           latencyMs: Math.max(0, Date.now() - startMs),
           ctx: prepared.ctx,
           apiLabel,
+          toolCalls: extractOpenAIToolCalls(response),
         });
       } catch (err) {
         if (err instanceof CircuitBreakerError) throw err;

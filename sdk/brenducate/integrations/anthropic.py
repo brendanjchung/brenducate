@@ -14,7 +14,7 @@ import functools
 import inspect
 import os
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..circuit_breaker import (
     CircuitBreaker,
@@ -24,6 +24,7 @@ from ..circuit_breaker import (
 )
 from ..monitor import Brenducate
 from ..pricing import calculate_cost, calculate_degradation_savings, extract_anthropic_usage
+from ._tool_fingerprint import format_tool_call_signature
 
 
 def _extract_tenant_header(kwargs: Dict[str, Any], default_tenant: Optional[str]) -> str:
@@ -148,6 +149,21 @@ def _extract_anthropic_preview(response: Any) -> str:
     return ""
 
 
+def _extract_anthropic_tool_calls(response: Any) -> List[Tuple[str, Any]]:
+    content = response.get("content") if isinstance(response, dict) else getattr(response, "content", None)
+    if not isinstance(content, (list, tuple)):
+        return []
+    calls: List[Tuple[str, Any]] = []
+    for block in content:
+        btype = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+        if btype == "tool_use":
+            name = block.get("name") if isinstance(block, dict) else getattr(block, "name", None)
+            binput = block.get("input") if isinstance(block, dict) else getattr(block, "input", None)
+            if name:
+                calls.append((str(name), binput if binput is not None else {}))
+    return calls
+
+
 def _record_anthropic_result(
     pulse: Brenducate,
     agent_id: str,
@@ -160,6 +176,7 @@ def _record_anthropic_result(
     usage_obj: Any,
     latency_ms: int,
     ctx: Any,
+    tool_calls: Optional[List[Tuple[str, Any]]] = None,
 ) -> None:
     usage = extract_anthropic_usage(usage_obj)
     cost = calculate_cost(executed_model, usage)
@@ -174,6 +191,7 @@ def _record_anthropic_result(
         if not pulse.capture_prompts
         else f"Prompt: {safe_prompt[:120]}\nResponse: {safe_content[:120]}"
     )
+    tool_call_str = format_tool_call_signature(tool_calls or [], pulse.capture_prompts)
 
     if ctx:
         if not ctx.state.original_model:
@@ -191,7 +209,7 @@ def _record_anthropic_result(
             reasoning_tokens=usage.reasoning_tokens,
             cost_usd=cost,
             saved_cost_usd=savings,
-            tool_call_str=f"messages.create(model='{executed_model}')",
+            tool_call_str=tool_call_str,
             step_type="degrade" if was_degraded else "tool",
             title=f"Anthropic ({executed_model})" + (" [Degraded]" if was_degraded else ""),
             content=step_detail,
@@ -248,7 +266,12 @@ def _record_anthropic_result(
         pulse._client.send_trace(payload)
 
 
-def _accumulate_anthropic_event(event: Any, usage_acc: Dict[str, int], text_parts: list) -> None:
+def _accumulate_anthropic_event(
+    event: Any,
+    usage_acc: Dict[str, int],
+    text_parts: list,
+    tool_blocks: Optional[Dict[int, Dict[str, Any]]] = None,
+) -> None:
     etype = getattr(event, "type", None) or (event.get("type") if isinstance(event, dict) else None)
     if etype == "message_start":
         msg = getattr(event, "message", None) or (event.get("message") if isinstance(event, dict) else None)
@@ -267,11 +290,55 @@ def _accumulate_anthropic_event(event: Any, usage_acc: Dict[str, int], text_part
                 usage_acc["output_tokens"] = max(usage_acc["output_tokens"], parsed.output_tokens)
             if parsed.input_tokens:
                 usage_acc["input_tokens"] = max(usage_acc["input_tokens"], parsed.input_tokens)
+    elif etype == "content_block_start" and tool_blocks is not None:
+        cb = getattr(event, "content_block", None) or (
+            event.get("content_block") if isinstance(event, dict) else None
+        )
+        if cb is not None:
+            cb_type = cb.get("type") if isinstance(cb, dict) else getattr(cb, "type", None)
+            cb_name = cb.get("name") if isinstance(cb, dict) else getattr(cb, "name", None)
+            if cb_type == "tool_use" and cb_name:
+                idx = event.get("index") if isinstance(event, dict) else getattr(event, "index", None)
+                if not isinstance(idx, int):
+                    idx = len(tool_blocks)
+                cb_input = cb.get("input") if isinstance(cb, dict) else getattr(cb, "input", None)
+                tool_blocks[idx] = {
+                    "name": str(cb_name),
+                    "partial_json": "",
+                    "initial_input": cb_input,
+                }
     elif etype == "content_block_delta":
         delta = getattr(event, "delta", None) or (event.get("delta") if isinstance(event, dict) else None)
-        txt = getattr(delta, "text", None) if delta else None
-        if txt and sum(len(x) for x in text_parts) < 300:
-            text_parts.append(txt)
+        if delta is not None:
+            txt = delta.get("text") if isinstance(delta, dict) else getattr(delta, "text", None)
+            if txt and sum(len(x) for x in text_parts) < 300:
+                text_parts.append(txt)
+            dtype = delta.get("type") if isinstance(delta, dict) else getattr(delta, "type", None)
+            partial = (
+                delta.get("partial_json")
+                if isinstance(delta, dict)
+                else getattr(delta, "partial_json", None)
+            )
+            if tool_blocks is not None and dtype == "input_json_delta" and isinstance(partial, str):
+                idx = event.get("index") if isinstance(event, dict) else getattr(event, "index", None)
+                if not isinstance(idx, int):
+                    idx = max(tool_blocks.keys()) if tool_blocks else -1
+                if idx in tool_blocks:
+                    tool_blocks[idx]["partial_json"] += partial
+
+
+def _collect_anthropic_stream_tool_calls(
+    tool_blocks: Dict[int, Dict[str, Any]],
+    snapshot_tool_calls: List[Tuple[str, Any]],
+) -> List[Tuple[str, Any]]:
+    if tool_blocks:
+        calls: List[Tuple[str, Any]] = []
+        for idx in sorted(tool_blocks.keys()):
+            blk = tool_blocks[idx]
+            args = blk["partial_json"] if blk["partial_json"] else (blk["initial_input"] or {})
+            calls.append((blk["name"], args))
+        return calls
+    return list(snapshot_tool_calls)
 
 
 class _SyncAnthropicStream:
@@ -284,6 +351,8 @@ class _SyncAnthropicStream:
         self._meta = meta
         self._usage_acc = {"input_tokens": 0, "cached_read": 0, "cache_create": 0, "output_tokens": 0}
         self._text: list = []
+        self._tool_blocks: Dict[int, Dict[str, Any]] = {}
+        self._snapshot_tool_calls: List[Tuple[str, Any]] = []
         self._iter = None if is_manager else iter(target)
         self._finalized = False
 
@@ -296,7 +365,7 @@ class _SyncAnthropicStream:
         try:
             ev = next(self._iter)
             try:
-                _accumulate_anthropic_event(ev, self._usage_acc, self._text)
+                _accumulate_anthropic_event(ev, self._usage_acc, self._text, self._tool_blocks)
             except Exception:
                 pass
             return ev
@@ -322,16 +391,19 @@ class _SyncAnthropicStream:
         if self._stream is None:
             return
         snap = getattr(self._stream, "current_message_snapshot", None)
-        if snap is not None and getattr(snap, "usage", None) is not None:
-            parsed = extract_anthropic_usage(snap.usage)
-            self._usage_acc["input_tokens"] = max(self._usage_acc["input_tokens"], parsed.input_tokens)
-            self._usage_acc["cached_read"] = max(self._usage_acc["cached_read"], parsed.cached_input_tokens)
-            self._usage_acc["cache_create"] = max(self._usage_acc["cache_create"], parsed.cache_creation_tokens)
-            self._usage_acc["output_tokens"] = max(self._usage_acc["output_tokens"], parsed.output_tokens)
+        if snap is not None:
+            if getattr(snap, "usage", None) is not None:
+                parsed = extract_anthropic_usage(snap.usage)
+                self._usage_acc["input_tokens"] = max(self._usage_acc["input_tokens"], parsed.input_tokens)
+                self._usage_acc["cached_read"] = max(self._usage_acc["cached_read"], parsed.cached_input_tokens)
+                self._usage_acc["cache_create"] = max(self._usage_acc["cache_create"], parsed.cache_creation_tokens)
+                self._usage_acc["output_tokens"] = max(self._usage_acc["output_tokens"], parsed.output_tokens)
             if not self._text:
                 preview = _extract_anthropic_preview(snap)
                 if preview:
                     self._text.append(preview)
+            if not self._tool_blocks and not self._snapshot_tool_calls:
+                self._snapshot_tool_calls = _extract_anthropic_tool_calls(snap)
 
     def _finalize(self) -> None:
         if self._finalized:
@@ -344,6 +416,7 @@ class _SyncAnthropicStream:
             "cache_creation_input_tokens": self._usage_acc["cache_create"],
             "output_tokens": self._usage_acc["output_tokens"],
         }
+        tool_calls = _collect_anthropic_stream_tool_calls(self._tool_blocks, self._snapshot_tool_calls)
         try:
             _record_anthropic_result(
                 pulse=self._meta["pulse"],
@@ -357,6 +430,7 @@ class _SyncAnthropicStream:
                 usage_obj=usage_dict,
                 latency_ms=latency_ms,
                 ctx=self._meta["ctx"],
+                tool_calls=tool_calls,
             )
         except CircuitBreakerException:
             raise
@@ -378,6 +452,8 @@ class _AsyncAnthropicStream:
         self._meta = meta
         self._usage_acc = {"input_tokens": 0, "cached_read": 0, "cache_create": 0, "output_tokens": 0}
         self._text: list = []
+        self._tool_blocks: Dict[int, Dict[str, Any]] = {}
+        self._snapshot_tool_calls: List[Tuple[str, Any]] = []
         self._aiter = None if is_manager else target.__aiter__()
         self._finalized = False
 
@@ -390,7 +466,7 @@ class _AsyncAnthropicStream:
         try:
             ev = await self._aiter.__anext__()
             try:
-                _accumulate_anthropic_event(ev, self._usage_acc, self._text)
+                _accumulate_anthropic_event(ev, self._usage_acc, self._text, self._tool_blocks)
             except Exception:
                 pass
             return ev
@@ -418,16 +494,19 @@ class _AsyncAnthropicStream:
         if self._stream is None:
             return
         snap = getattr(self._stream, "current_message_snapshot", None)
-        if snap is not None and getattr(snap, "usage", None) is not None:
-            parsed = extract_anthropic_usage(snap.usage)
-            self._usage_acc["input_tokens"] = max(self._usage_acc["input_tokens"], parsed.input_tokens)
-            self._usage_acc["cached_read"] = max(self._usage_acc["cached_read"], parsed.cached_input_tokens)
-            self._usage_acc["cache_create"] = max(self._usage_acc["cache_create"], parsed.cache_creation_tokens)
-            self._usage_acc["output_tokens"] = max(self._usage_acc["output_tokens"], parsed.output_tokens)
+        if snap is not None:
+            if getattr(snap, "usage", None) is not None:
+                parsed = extract_anthropic_usage(snap.usage)
+                self._usage_acc["input_tokens"] = max(self._usage_acc["input_tokens"], parsed.input_tokens)
+                self._usage_acc["cached_read"] = max(self._usage_acc["cached_read"], parsed.cached_input_tokens)
+                self._usage_acc["cache_create"] = max(self._usage_acc["cache_create"], parsed.cache_creation_tokens)
+                self._usage_acc["output_tokens"] = max(self._usage_acc["output_tokens"], parsed.output_tokens)
             if not self._text:
                 preview = _extract_anthropic_preview(snap)
                 if preview:
                     self._text.append(preview)
+            if not self._tool_blocks and not self._snapshot_tool_calls:
+                self._snapshot_tool_calls = _extract_anthropic_tool_calls(snap)
 
     def _finalize(self) -> None:
         if self._finalized:
@@ -440,6 +519,7 @@ class _AsyncAnthropicStream:
             "cache_creation_input_tokens": self._usage_acc["cache_create"],
             "output_tokens": self._usage_acc["output_tokens"],
         }
+        tool_calls = _collect_anthropic_stream_tool_calls(self._tool_blocks, self._snapshot_tool_calls)
         try:
             _record_anthropic_result(
                 pulse=self._meta["pulse"],
@@ -453,6 +533,7 @@ class _AsyncAnthropicStream:
                 usage_obj=usage_dict,
                 latency_ms=latency_ms,
                 ctx=self._meta["ctx"],
+                tool_calls=tool_calls,
             )
         except CircuitBreakerException:
             raise
@@ -548,6 +629,7 @@ def wrap_anthropic(
                             getattr(response, "usage", None),
                             latency_ms,
                             ctx,
+                            tool_calls=_extract_anthropic_tool_calls(response),
                         )
                     except CircuitBreakerException:
                         raise
@@ -601,6 +683,7 @@ def wrap_anthropic(
                             getattr(response, "usage", None),
                             latency_ms,
                             ctx,
+                            tool_calls=_extract_anthropic_tool_calls(response),
                         )
                     except CircuitBreakerException:
                         raise

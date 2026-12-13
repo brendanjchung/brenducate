@@ -560,3 +560,336 @@ test("6. Standalone offline mode (no apiKey): zero network calls, local step-dow
     if (prevEnvKey !== undefined) process.env.BRENDUCATE_API_KEY = prevEnvKey;
   }
 });
+
+test("7. Loop detector: zero false positives on legitimate multi-step same-model runs (OpenAI, Anthropic, Vercel)", async () => {
+  const brenducate = new Brenducate();
+  const breaker = new CircuitBreaker({
+    maxHops: 10,
+    maxCostUsd: 5.0,
+    degradeAfterCostUsd: null,
+    killOnInfiniteLoop: true,
+    maxDuplicateCalls: 2,
+  });
+
+  // 7a. OpenAI: 5 consecutive calls on gpt-5 (2 plain text + 3 distinct tool-call args) must NOT trip
+  let oaiStep = 0;
+  const oaiClient = wrapOpenAI(
+    {
+      chat: {
+        completions: {
+          async create() {
+            oaiStep += 1;
+            if (oaiStep <= 2) {
+              return {
+                choices: [{ message: { content: `Reasoning step ${oaiStep}` } }],
+                usage: { prompt_tokens: 200, completion_tokens: 50 },
+              };
+            }
+            return {
+              choices: [
+                {
+                  message: {
+                    content: null,
+                    tool_calls: [
+                      {
+                        type: "function",
+                        function: {
+                          name: "query_db",
+                          arguments: JSON.stringify({ row_id: oaiStep }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 200, completion_tokens: 50 },
+            };
+          },
+        },
+      },
+    },
+    { client: brenducate, circuitBreaker: breaker }
+  );
+
+  await brenducate.trace({ agentId: "oai-multi", circuitBreaker: breaker }, async () => {
+    for (let i = 0; i < 5; i++) {
+      await oaiClient.chat.completions.create({
+        model: "gpt-5",
+        messages: [{ role: "user", content: `Task ${i}` }],
+      });
+    }
+  });
+  assert.equal(oaiStep, 5);
+
+  // 7b. Anthropic: 5 consecutive calls on claude-sonnet-4-5 (including non-consecutive repeated tool calls separated by text)
+  let antStep = 0;
+  const antClient = wrapAnthropic(
+    {
+      messages: {
+        async create() {
+          antStep += 1;
+          if (antStep === 3) {
+            // Plain text progress turn breaks consecutive tool-call streak
+            return {
+              content: [{ type: "text", text: "Summarizing intermediate findings" }],
+              usage: { input_tokens: 200, output_tokens: 50 },
+            };
+          }
+          return {
+            content: [{ type: "tool_use", name: "fetch_doc", input: { id: "same_doc" } }],
+            usage: { input_tokens: 200, output_tokens: 50 },
+          };
+        },
+      },
+    },
+    { client: brenducate, circuitBreaker: breaker }
+  );
+
+  await brenducate.trace({ agentId: "ant-multi", circuitBreaker: breaker }, async () => {
+    // Steps 1 & 2: fetch_doc("same_doc"), Step 3: text (resets streak), Steps 4 & 5: fetch_doc("same_doc")
+    for (let i = 0; i < 5; i++) {
+      await antClient.messages.create({
+        model: "claude-sonnet-4-5-20250929",
+        max_tokens: 256,
+        messages: [{ role: "user", content: `Step ${i}` }],
+      });
+    }
+  });
+  assert.equal(antStep, 5);
+
+  // 7c. Vercel AI SDK: 5 consecutive generate calls on gpt-5 with different tool args
+  let vercelStep = 0;
+  const vercelModel = wrapVercelModel(
+    {
+      modelId: "gpt-5",
+      async doGenerate() {
+        vercelStep += 1;
+        return {
+          text: "",
+          toolCalls: [{ toolName: "search_web", args: { q: `query_${vercelStep}` } }],
+          usage: { inputTokens: 150, outputTokens: 40 },
+        };
+      },
+      async doStream() {
+        return { stream: new ReadableStream({ start(c) { c.close(); } }) };
+      },
+    },
+    { client: brenducate, circuitBreaker: breaker }
+  );
+
+  await brenducate.trace({ agentId: "vercel-multi", circuitBreaker: breaker }, async () => {
+    for (let i = 0; i < 5; i++) {
+      await vercelModel.doGenerate({ prompt: `Step ${i}` });
+    }
+  });
+  assert.equal(vercelStep, 5);
+});
+
+test("8. Loop detector: catches real 3x identical tool-call loops across non-stream, stream, key order, and metadata-only mode", async () => {
+  const { mockFetch, getShippedTraces } = createMockFetch();
+  const brenducate = new Brenducate({
+    apiKey: "br_live_test",
+    enableBackgroundSync: false,
+    capturePrompts: false, // metadata-only: must catch loop AND never leak raw arg values
+    fetch: mockFetch,
+  });
+  const breaker = new CircuitBreaker({
+    maxHops: 10,
+    maxCostUsd: 5.0,
+    degradeAfterCostUsd: null,
+    killOnInfiniteLoop: true,
+    maxDuplicateCalls: 2,
+  });
+
+  // 8a. OpenAI non-streaming with reordered JSON keys + secret value (must match & redact)
+  let oaiTurn = 0;
+  const oaiClient = wrapOpenAI(
+    {
+      chat: {
+        completions: {
+          async create(params) {
+            oaiTurn += 1;
+            if (params.stream) {
+              async function* streamGen() {
+                yield {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [{ index: 0, function: { name: "sql_query", arguments: '{"sql":' } }],
+                      },
+                    },
+                  ],
+                };
+                yield {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [{ index: 0, function: { arguments: '"SELECT 1"}' } }],
+                      },
+                    },
+                  ],
+                };
+                yield { choices: [], usage: { prompt_tokens: 100, completion_tokens: 20 } };
+              }
+              return streamGen();
+            }
+            const args =
+              oaiTurn % 2 === 0
+                ? '{"b":"TOP_SECRET_SSN","a":42}'
+                : '{"a":42,"b":"TOP_SECRET_SSN"}';
+            return {
+              choices: [
+                {
+                  message: {
+                    content: null,
+                    tool_calls: [{ type: "function", function: { name: "lookup_user", arguments: args } }],
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 100, completion_tokens: 20 },
+            };
+          },
+        },
+      },
+    },
+    { client: brenducate, circuitBreaker: breaker }
+  );
+
+  await assert.rejects(
+    () =>
+      brenducate.trace({ agentId: "oai-loop", circuitBreaker: breaker }, async () => {
+        for (let i = 0; i < 4; i++) {
+          await oaiClient.chat.completions.create({
+            model: "gpt-5",
+            messages: [{ role: "user", content: `Try ${i}` }],
+          });
+        }
+      }),
+    CircuitBreakerError
+  );
+  assert.equal(oaiTurn, 3);
+
+  // 8b. OpenAI streaming tool-call loop
+  oaiTurn = 0;
+  await assert.rejects(
+    () =>
+      brenducate.trace({ agentId: "oai-stream-loop", circuitBreaker: breaker }, async () => {
+        for (let i = 0; i < 4; i++) {
+          const stream = await oaiClient.chat.completions.create({
+            model: "gpt-5",
+            messages: [{ role: "user", content: `Stream try ${i}` }],
+            stream: true,
+          });
+          for await (const _chunk of stream) {
+            // drain
+          }
+        }
+      }),
+    CircuitBreakerError
+  );
+  assert.equal(oaiTurn, 3);
+
+  // 8c. Anthropic SSE streaming tool_use loop
+  let antTurn = 0;
+  const antClient = wrapAnthropic(
+    {
+      messages: {
+        async create() {
+          antTurn += 1;
+          async function* antStream() {
+            yield { type: "message_start", message: { usage: { input_tokens: 100, output_tokens: 1 } } };
+            yield {
+              type: "content_block_start",
+              index: 0,
+              content_block: { type: "tool_use", name: "run_sql", input: {} },
+            };
+            yield {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "input_json_delta", partial_json: '{"q":"SELECT ' },
+            };
+            yield {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "input_json_delta", partial_json: '1"}' },
+            };
+            yield { type: "message_delta", usage: { output_tokens: 25 } };
+          }
+          return antStream();
+        },
+      },
+    },
+    { client: brenducate, circuitBreaker: breaker }
+  );
+
+  await assert.rejects(
+    () =>
+      brenducate.trace({ agentId: "ant-stream-loop", circuitBreaker: breaker }, async () => {
+        for (let i = 0; i < 4; i++) {
+          const s = await antClient.messages.create({
+            model: "claude-sonnet-4-5-20250929",
+            max_tokens: 256,
+            messages: [{ role: "user", content: `Try ${i}` }],
+            stream: true,
+          });
+          for await (const _ev of s) {
+            // drain
+          }
+        }
+      }),
+    CircuitBreakerError
+  );
+  assert.equal(antTurn, 3);
+
+  // 8d. Vercel AI SDK wrapStream tool-call loop
+  let vercelTurn = 0;
+  const vercelModel = wrapVercelModel(
+    {
+      modelId: "gpt-5",
+      async doGenerate() {
+        return { text: "", usage: { inputTokens: 10, outputTokens: 5 } };
+      },
+      async doStream() {
+        vercelTurn += 1;
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue({
+              type: "tool-call",
+              toolCallId: `tc_${vercelTurn}`,
+              toolName: "read_file",
+              args: { path: "/etc/hosts" },
+            });
+            controller.enqueue({
+              type: "finish",
+              usage: { inputTokens: 100, outputTokens: 20 },
+            });
+            controller.close();
+          },
+        });
+        return { stream };
+      },
+    },
+    { client: brenducate, circuitBreaker: breaker }
+  );
+
+  await assert.rejects(
+    () =>
+      brenducate.trace({ agentId: "vercel-stream-loop", circuitBreaker: breaker }, async () => {
+        for (let i = 0; i < 4; i++) {
+          const { stream } = await vercelModel.doStream({ prompt: `Try ${i}` });
+          const reader = stream.getReader();
+          while (true) {
+            const { done } = await reader.read();
+            if (done) break;
+          }
+        }
+      }),
+    CircuitBreakerError
+  );
+  assert.equal(vercelTurn, 3);
+
+  // Verify zero secret argument leakage in shipped metadata-only traces
+  await brenducate.flush();
+  const serialized = JSON.stringify(getShippedTraces());
+  assert.ok(!serialized.includes("TOP_SECRET_SSN"), "Raw tool arguments leaked in metadata-only mode");
+});

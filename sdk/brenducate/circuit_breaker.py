@@ -264,17 +264,21 @@ class ExecutionState:
             )
 
         # Guardrail 3: Repetitive tool loop detection
-        if breaker.kill_on_infinite_loop and tool_call_str:
-            self._tool_call_history.append(tool_call_str)
-            tail = self._tool_call_history[-breaker.max_duplicate_calls - 1:]
-            if len(tail) > breaker.max_duplicate_calls and len(set(tail)) == 1:
-                raise CircuitBreakerException(
-                    reason=(
-                        f"Repetitive tool loop detected ({breaker.max_duplicate_calls + 1}x "
-                        f"identical calls): '{tool_call_str[:80]}'"
-                    ),
-                    hops=self.hops,
-                    cost_usd=self.cost_usd,
-                    tokens=self.total_tokens,
-                    tenant_id=tenant_id,
-                )
+        if breaker.kill_on_infinite_loop:
+            if tool_call_str:
+                self._tool_call_history.append(tool_call_str)
+                tail = self._tool_call_history[-breaker.max_duplicate_calls - 1:]
+                if len(tail) > breaker.max_duplicate_calls and len(set(tail)) == 1:
+                    raise CircuitBreakerException(
+                        reason=(
+                            f"Repetitive tool loop detected ({breaker.max_duplicate_calls + 1}x "
+                            f"identical calls): '{tool_call_str[:80]}'"
+                        ),
+                        hops=self.hops,
+                        cost_usd=self.cost_usd,
+                        tokens=self.total_tokens,
+                        tenant_id=tenant_id,
+                    )
+            else:
+                # Non-tool turn resets consecutive identical tool-call streak
+                self._tool_call_history.clear()

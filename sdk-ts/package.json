@@ -1,6 +1,6 @@
 {
   "name": "brenducate",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "In-process OpenAI, Anthropic, & Vercel AI SDK margin guardrails: per-tenant spend caps, same-family Smart Degradation, and <1ms loop interception with zero proxy latency.",
   "keywords": [
     "ai",

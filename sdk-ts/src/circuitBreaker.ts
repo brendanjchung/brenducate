@@ -288,20 +288,25 @@ export class ExecutionState {
     }
 
     // Guardrail 3: Repetitive tool loop detection (<1ms in-memory)
-    if (opts.breaker.killOnInfiniteLoop && toolCall) {
-      this.toolCallHistory.push(toolCall);
-      const windowSize = opts.breaker.maxDuplicateCalls + 1;
-      if (this.toolCallHistory.length >= windowSize) {
-        const tail = this.toolCallHistory.slice(-windowSize);
-        if (tail.every((item) => item === tail[0])) {
-          throw new CircuitBreakerError({
-            reason: `Repetitive tool loop detected (${windowSize}x identical calls): '${toolCall.slice(0, 80)}'`,
-            hops: this.hops,
-            costUsd: this.costUsd,
-            tokens: this.totalTokens,
-            tenantId,
-          });
+    if (opts.breaker.killOnInfiniteLoop) {
+      if (toolCall) {
+        this.toolCallHistory.push(toolCall);
+        const windowSize = opts.breaker.maxDuplicateCalls + 1;
+        if (this.toolCallHistory.length >= windowSize) {
+          const tail = this.toolCallHistory.slice(-windowSize);
+          if (tail.every((item) => item === tail[0])) {
+            throw new CircuitBreakerError({
+              reason: `Repetitive tool loop detected (${windowSize}x identical calls): '${toolCall.slice(0, 80)}'`,
+              hops: this.hops,
+              costUsd: this.costUsd,
+              tokens: this.totalTokens,
+              tenantId,
+            });
+          }
         }
+      } else {
+        // Non-tool turn resets consecutive identical tool-call streak
+        this.toolCallHistory.length = 0;
       }
     }
   }

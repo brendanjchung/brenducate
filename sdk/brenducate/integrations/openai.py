@@ -12,7 +12,7 @@ import functools
 import inspect
 import os
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..circuit_breaker import (
     CircuitBreaker,
@@ -22,6 +22,7 @@ from ..circuit_breaker import (
 )
 from ..monitor import Brenducate
 from ..pricing import calculate_cost, calculate_degradation_savings, extract_openai_usage
+from ._tool_fingerprint import format_tool_call_signature
 
 
 def _extract_tenant_header(kwargs: Dict[str, Any], default_tenant: Optional[str]) -> str:
@@ -79,8 +80,51 @@ def _extract_response_preview(response: Any) -> str:
     return ""
 
 
-def _build_tool_fingerprint(requested_model: str, kwargs: Dict[str, Any], prompt_str: str) -> str:
-    return f"openai.chat.completions.create(model='{requested_model}', prompt='{prompt_str[:80]}')"
+def _get_field(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _extract_openai_tool_calls(response: Any) -> List[Tuple[str, Any]]:
+    """Extract emitted tool/function calls from Chat Completions or Responses API objects."""
+    if response is None:
+        return []
+    calls: List[Tuple[str, Any]] = []
+
+    choices = _get_field(response, "choices")
+    if isinstance(choices, (list, tuple)) and choices:
+        msg = _get_field(choices[0], "message")
+        if msg is not None:
+            tool_calls = _get_field(msg, "tool_calls")
+            if isinstance(tool_calls, (list, tuple)) and tool_calls:
+                for tc in tool_calls:
+                    fn = _get_field(tc, "function")
+                    fn_name = _get_field(fn, "name") if fn is not None else None
+                    if fn_name:
+                        calls.append((str(fn_name), _get_field(fn, "arguments", "")))
+                        continue
+                    custom = _get_field(tc, "custom")
+                    custom_name = _get_field(custom, "name") if custom is not None else None
+                    if custom_name:
+                        calls.append((str(custom_name), _get_field(custom, "input", "")))
+            else:
+                fn_call = _get_field(msg, "function_call")
+                fn_name = _get_field(fn_call, "name") if fn_call is not None else None
+                if fn_name:
+                    calls.append((str(fn_name), _get_field(fn_call, "arguments", "")))
+
+    output = _get_field(response, "output")
+    if isinstance(output, (list, tuple)):
+        for item in output:
+            itype = _get_field(item, "type")
+            iname = _get_field(item, "name")
+            if itype == "function_call" and iname:
+                calls.append((str(iname), _get_field(item, "arguments", "")))
+            elif itype == "custom_tool_call" and iname:
+                calls.append((str(iname), _get_field(item, "input", "")))
+
+    return calls
 
 
 def _prepare_openai_call(
@@ -188,6 +232,7 @@ def _record_openai_result(
     latency_ms: int,
     ctx: Any,
     api_label: str = "chat.completions.create",
+    tool_calls: Optional[List[Tuple[str, Any]]] = None,
 ) -> None:
     usage = extract_openai_usage(usage_obj)
     cost = calculate_cost(executed_model, usage)
@@ -203,6 +248,7 @@ def _record_openai_result(
         if not pulse.capture_prompts
         else f"Prompt: {safe_prompt[:120]}\nResponse: {safe_content[:120]}"
     )
+    tool_call_str = format_tool_call_signature(tool_calls or [], pulse.capture_prompts)
 
     if ctx:
         if not ctx.state.original_model:
@@ -220,7 +266,7 @@ def _record_openai_result(
             reasoning_tokens=usage.reasoning_tokens,
             cost_usd=cost,
             saved_cost_usd=savings,
-            tool_call_str=f"{api_label}(model='{executed_model}')",
+            tool_call_str=tool_call_str,
             step_type="degrade" if was_degraded else "tool",
             title=f"OpenAI ({executed_model})" + (" [Degraded]" if was_degraded else ""),
             content=step_detail,
@@ -280,27 +326,80 @@ def _record_openai_result(
         pulse._client.send_trace(payload)
 
 
-def _extract_chunk_delta_and_usage(chunk: Any, current_usage: Any, chunks_text: list) -> Any:
-    usage = getattr(chunk, "usage", None)
+def _extract_chunk_delta_and_usage(
+    chunk: Any,
+    current_usage: Any,
+    chunks_text: list,
+    delta_tool_calls: Optional[Dict[int, Dict[str, str]]] = None,
+    resp_tool_calls: Optional[List[Tuple[str, Any]]] = None,
+    item_done_tool_calls: Optional[List[Tuple[str, Any]]] = None,
+) -> Any:
+    usage = _get_field(chunk, "usage")
     if usage is not None:
         current_usage = usage
-    ev_type = getattr(chunk, "type", None)
+    ev_type = _get_field(chunk, "type")
     if ev_type == "response.completed":
-        resp_obj = getattr(chunk, "response", None)
-        resp_usage = getattr(resp_obj, "usage", None) if resp_obj is not None else None
+        resp_obj = _get_field(chunk, "response")
+        resp_usage = _get_field(resp_obj, "usage") if resp_obj is not None else None
         if resp_usage is not None:
             current_usage = resp_usage
+        if resp_tool_calls is not None and resp_obj is not None:
+            extracted = _extract_openai_tool_calls(resp_obj)
+            if extracted:
+                resp_tool_calls[:] = extracted
+    elif ev_type == "response.output_item.done" and item_done_tool_calls is not None:
+        item = _get_field(chunk, "item")
+        if item is not None:
+            itype = _get_field(item, "type")
+            iname = _get_field(item, "name")
+            if itype == "function_call" and iname:
+                item_done_tool_calls.append((str(iname), _get_field(item, "arguments", "")))
+            elif itype == "custom_tool_call" and iname:
+                item_done_tool_calls.append((str(iname), _get_field(item, "input", "")))
     elif ev_type == "response.output_text.delta":
-        delta_txt = getattr(chunk, "delta", None)
+        delta_txt = _get_field(chunk, "delta")
         if delta_txt and sum(len(x) for x in chunks_text) < 300:
             chunks_text.append(delta_txt)
-    choices = getattr(chunk, "choices", None)
+    choices = _get_field(chunk, "choices")
     if choices and len(choices) > 0:
-        delta = getattr(choices[0], "delta", None)
-        content = getattr(delta, "content", None) if delta is not None else None
+        delta = _get_field(choices[0], "delta")
+        content = _get_field(delta, "content") if delta is not None else None
         if content and sum(len(x) for x in chunks_text) < 300:
             chunks_text.append(content)
+        tc_list = _get_field(delta, "tool_calls") if delta is not None else None
+        if delta_tool_calls is not None and isinstance(tc_list, (list, tuple)):
+            for tc in tc_list:
+                idx = _get_field(tc, "index")
+                if not isinstance(idx, int):
+                    idx = len(delta_tool_calls)
+                entry = delta_tool_calls.setdefault(idx, {"name": "", "args": ""})
+                fn = _get_field(tc, "function")
+                if fn is not None:
+                    fn_name = _get_field(fn, "name")
+                    fn_args = _get_field(fn, "arguments")
+                    if isinstance(fn_name, str):
+                        entry["name"] += fn_name
+                    if isinstance(fn_args, str):
+                        entry["args"] += fn_args
     return current_usage
+
+
+def _collect_stream_tool_calls(
+    delta_tool_calls: Dict[int, Dict[str, str]],
+    resp_tool_calls: List[Tuple[str, Any]],
+    item_done_tool_calls: List[Tuple[str, Any]],
+) -> List[Tuple[str, Any]]:
+    if delta_tool_calls:
+        return [
+            (delta_tool_calls[idx]["name"], delta_tool_calls[idx]["args"])
+            for idx in sorted(delta_tool_calls.keys())
+            if delta_tool_calls[idx]["name"]
+        ]
+    if resp_tool_calls:
+        return list(resp_tool_calls)
+    if item_done_tool_calls:
+        return list(item_done_tool_calls)
+    return []
 
 
 class _SyncOpenAIStream:
@@ -312,6 +411,9 @@ class _SyncOpenAIStream:
         self._meta = meta
         self._usage = None
         self._text: list = []
+        self._delta_tool_calls: Dict[int, Dict[str, str]] = {}
+        self._resp_tool_calls: List[Tuple[str, Any]] = []
+        self._item_done_tool_calls: List[Tuple[str, Any]] = []
         self._finalized = False
 
     def __iter__(self):
@@ -321,7 +423,14 @@ class _SyncOpenAIStream:
         try:
             chunk = next(self._iter)
             try:
-                self._usage = _extract_chunk_delta_and_usage(chunk, self._usage, self._text)
+                self._usage = _extract_chunk_delta_and_usage(
+                    chunk,
+                    self._usage,
+                    self._text,
+                    self._delta_tool_calls,
+                    self._resp_tool_calls,
+                    self._item_done_tool_calls,
+                )
             except Exception:
                 pass
             return chunk
@@ -354,6 +463,9 @@ class _SyncOpenAIStream:
             return
         self._finalized = True
         latency_ms = int((time.monotonic() - self._meta["start_time"]) * 1000)
+        tool_calls = _collect_stream_tool_calls(
+            self._delta_tool_calls, self._resp_tool_calls, self._item_done_tool_calls
+        )
         try:
             _record_openai_result(
                 pulse=self._meta["pulse"],
@@ -368,6 +480,7 @@ class _SyncOpenAIStream:
                 latency_ms=latency_ms,
                 ctx=self._meta["ctx"],
                 api_label=self._meta.get("api_label", "chat.completions.create"),
+                tool_calls=tool_calls,
             )
         except CircuitBreakerException:
             raise
@@ -387,6 +500,9 @@ class _AsyncOpenAIStream:
         self._meta = meta
         self._usage = None
         self._text: list = []
+        self._delta_tool_calls: Dict[int, Dict[str, str]] = {}
+        self._resp_tool_calls: List[Tuple[str, Any]] = []
+        self._item_done_tool_calls: List[Tuple[str, Any]] = []
         self._finalized = False
 
     def __aiter__(self):
@@ -396,7 +512,14 @@ class _AsyncOpenAIStream:
         try:
             chunk = await self._aiter.__anext__()
             try:
-                self._usage = _extract_chunk_delta_and_usage(chunk, self._usage, self._text)
+                self._usage = _extract_chunk_delta_and_usage(
+                    chunk,
+                    self._usage,
+                    self._text,
+                    self._delta_tool_calls,
+                    self._resp_tool_calls,
+                    self._item_done_tool_calls,
+                )
             except Exception:
                 pass
             return chunk
@@ -429,6 +552,9 @@ class _AsyncOpenAIStream:
             return
         self._finalized = True
         latency_ms = int((time.monotonic() - self._meta["start_time"]) * 1000)
+        tool_calls = _collect_stream_tool_calls(
+            self._delta_tool_calls, self._resp_tool_calls, self._item_done_tool_calls
+        )
         try:
             _record_openai_result(
                 pulse=self._meta["pulse"],
@@ -443,6 +569,7 @@ class _AsyncOpenAIStream:
                 latency_ms=latency_ms,
                 ctx=self._meta["ctx"],
                 api_label=self._meta.get("api_label", "chat.completions.create"),
+                tool_calls=tool_calls,
             )
         except CircuitBreakerException:
             raise
@@ -542,6 +669,7 @@ def _patch_openai_endpoint(
                     latency_ms,
                     ctx,
                     api_label=api_label,
+                    tool_calls=_extract_openai_tool_calls(response),
                 )
             except CircuitBreakerException:
                 raise
@@ -612,6 +740,7 @@ def _patch_openai_endpoint(
                     latency_ms,
                     ctx,
                     api_label=api_label,
+                    tool_calls=_extract_openai_tool_calls(response),
                 )
             except CircuitBreakerException:
                 raise
