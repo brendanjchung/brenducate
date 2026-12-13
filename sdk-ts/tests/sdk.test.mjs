@@ -1364,3 +1364,344 @@ test("10. Node 18/20 ESM AsyncLocalStorage, fail-loud concurrent fallback, unack
   assert.equal(await sentinel.syncPoliciesNow(), true);
   assert.equal(sentinel._client.policyStore.localSpendDelta.sticky_tenant, undefined);
 });
+
+test("11. Invariant Suite: (1) Interleaved tenant isolation, (2) Dropped-202 accounting integrity, (3) Streaming withTenant() enforcement", async () => {
+  // ── Invariant 1: Interleaved concurrent Tenant A & Tenant B isolation (spend, degradation, loop state) ──
+  const isoSdk = new Brenducate();
+  const isoBreaker = new CircuitBreaker({
+    degradeAfterCostUsd: 0.1,
+    maxCostUsd: 5.0,
+    maxHops: 10,
+    killOnInfiniteLoop: true,
+    maxDuplicateCalls: 2,
+  });
+
+  const modelsByTenant = { tenant_A: [], tenant_B: [] };
+  let stepA = 0;
+  let stepB = 0;
+
+  const sharedOai = wrapOpenAI(
+    {
+      chat: {
+        completions: {
+          async create(params) {
+            const prompt = params.messages[0].content;
+            const isA = prompt.startsWith("A:");
+            if (isA) {
+              stepA += 1;
+              modelsByTenant.tenant_A.push(params.model);
+              await new Promise((r) => setTimeout(r, 12));
+              return {
+                choices: [
+                  {
+                    message: {
+                      content: null,
+                      tool_calls: [
+                        {
+                          type: "function",
+                          function: { name: "fetch_invoice", arguments: '{"id":"same"}' },
+                        },
+                      ],
+                    },
+                  },
+                ],
+                usage: { prompt_tokens: 100_000, completion_tokens: 20_000 }, // ~$0.325 on gpt-5 (> $0.10 soft cap)
+              };
+            }
+            stepB += 1;
+            modelsByTenant.tenant_B.push(params.model);
+            await new Promise((r) => setTimeout(r, 8));
+            return {
+              choices: [
+                {
+                  message: {
+                    content: null,
+                    tool_calls: [
+                      {
+                        type: "function",
+                        function: { name: "search_docs", arguments: JSON.stringify({ q: `b_${stepB}` }) },
+                      },
+                    ],
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 200, completion_tokens: 50 },
+            };
+          },
+        },
+      },
+    },
+    { client: isoSdk, circuitBreaker: isoBreaker }
+  );
+
+  let tenantAErr = null;
+  await Promise.all([
+    isoSdk.withTenant("tenant_A", async () => {
+      try {
+        for (let i = 0; i < 4; i++) {
+          await sharedOai.chat.completions.create({
+            model: "gpt-5",
+            messages: [{ role: "user", content: `A: step ${i}` }],
+          });
+        }
+      } catch (err) {
+        tenantAErr = err;
+      }
+    }),
+    isoSdk.withTenant("tenant_B", async () => {
+      for (let i = 0; i < 3; i++) {
+        await sharedOai.chat.completions.create({
+          model: "gpt-5",
+          messages: [{ role: "user", content: `B: step ${i}` }],
+        });
+      }
+    }),
+  ]);
+
+  assert.ok(tenantAErr instanceof CircuitBreakerError, "Tenant A must trip 3x duplicate tool loop");
+  assert.deepEqual(modelsByTenant.tenant_A, ["gpt-5", "gpt-5-mini", "gpt-5-mini"]);
+  // Tenant B must never degrade or trip because of Tenant A's spend or loop
+  assert.deepEqual(modelsByTenant.tenant_B, ["gpt-5", "gpt-5", "gpt-5"]);
+  assert.ok(
+    (isoSdk._client.policyStore.localSpendDelta.tenant_B ?? 0) < 0.01,
+    "Tenant A spend must never leak into Tenant B"
+  );
+
+  // ── Invariant 2: Spend accounting integrity (server commits -> response dropped -> policy sync -> retry -> exact 1x) ──
+  const committedEventIds = new Set();
+  let committedServerSpend = 0;
+  let dropFirstPostResponse = true;
+
+  const acctFetch = async (url, init = {}) => {
+    if (String(url).endsWith("/v1/policies/sync")) {
+      return new Response(
+        JSON.stringify({
+          policy: { tenant_daily_degrade_usd: 1.0, tenant_daily_cap_usd: 10.0 },
+          period_date: "2026-12-12",
+          tenants: committedServerSpend > 0
+            ? {
+                tenant_acct: {
+                  spent_today_usd: Number(committedServerSpend.toFixed(6)),
+                  status: "ok",
+                  override_mode: "auto",
+                },
+              }
+            : {},
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    const body = JSON.parse(init.body);
+    const items = Array.isArray(body.traces) ? body.traces : [body];
+    for (const item of items) {
+      if (!committedEventIds.has(item.event_id)) {
+        committedEventIds.add(item.event_id);
+        committedServerSpend += Number(item.cost_usd || 0);
+      }
+    }
+    if (dropFirstPostResponse) {
+      dropFirstPostResponse = false;
+      throw new TypeError("Simulated TCP reset after server commit");
+    }
+    return new Response(
+      JSON.stringify({
+        status: "accepted",
+        period_date: "2026-12-12",
+        policy: { tenant_daily_degrade_usd: 1.0, tenant_daily_cap_usd: 10.0 },
+        tenants: {
+          tenant_acct: {
+            spent_today_usd: Number(committedServerSpend.toFixed(6)),
+            status: "ok",
+            override_mode: "auto",
+          },
+        },
+      }),
+      { status: 202, headers: { "content-type": "application/json" } }
+    );
+  };
+
+  const acctSdk = new Brenducate({
+    apiKey: "br_live_acct",
+    enableBackgroundSync: false,
+    fetch: acctFetch,
+  });
+  const acctClient = wrapOpenAI(
+    {
+      chat: {
+        completions: {
+          async create() {
+            return {
+              choices: [{ message: { content: "done" } }],
+              usage: { prompt_tokens: 100_000, completion_tokens: 20_000 }, // exact $0.325 on gpt-5
+            };
+          },
+        },
+      },
+    },
+    { client: acctSdk }
+  );
+
+  await acctSdk.withTenant("tenant_acct", () =>
+    acctClient.chat.completions.create({
+      model: "gpt-5",
+      messages: [{ role: "user", content: "single billed turn" }],
+    })
+  );
+
+  // First flush: server commits $0.325, then TCP connection drops before SDK gets 202
+  assert.equal(await acctSdk.flush(500), 0);
+  assert.equal(acctSdk._client.queuedCount, 1);
+  assert.equal(Number(committedServerSpend.toFixed(6)), 0.325);
+
+  // Mid-retry policy sync runs while event is still queued -> unacked delta must remain intact
+  assert.equal(await acctSdk.syncPoliciesNow(), true);
+  assert.equal(Number((acctSdk._client.policyStore.localSpendDelta.tenant_acct ?? 0).toFixed(6)), 0.325);
+
+  // Retry succeeds -> server deduplicates event_id; BOTH server and SDK converge to exact 1x ($0.325)
+  assert.equal(await acctSdk.flush(500), 1);
+  assert.equal(acctSdk._client.queuedCount, 0);
+  assert.equal(committedEventIds.size, 1);
+  assert.equal(Number(committedServerSpend.toFixed(6)), 0.325);
+  assert.equal(acctSdk._client.policyStore.localSpendDelta.tenant_acct, undefined);
+  assert.equal(acctSdk._client.policyStore.ackedPendingSync.tenant_acct, undefined);
+  assert.equal(acctSdk._client.policyStore.tenants.tenant_acct.spent_today_usd, 0.325);
+
+  // ── Invariant 3: Streaming + non-streaming enforcement inside withTenant() (no trace()) across all 3 adapters ──
+  const enfSdk = new Brenducate();
+
+  // 3a. OpenAI streaming maxHops=2 inside withTenant()
+  let oaiStreamCalls = 0;
+  const oaiStreamClient = wrapOpenAI(
+    {
+      chat: {
+        completions: {
+          async create() {
+            oaiStreamCalls += 1;
+            async function* gen() {
+              yield { choices: [{ delta: { content: "ok" } }] };
+              yield { choices: [], usage: { prompt_tokens: 100, completion_tokens: 20 } };
+            }
+            return gen();
+          },
+        },
+      },
+    },
+    { client: enfSdk, circuitBreaker: new CircuitBreaker({ maxHops: 2, maxCostUsd: 5.0 }) }
+  );
+
+  await assert.rejects(
+    () =>
+      enfSdk.withTenant("t_oai_stream", async () => {
+        for (let i = 0; i < 3; i++) {
+          const s = await oaiStreamClient.chat.completions.create({
+            model: "gpt-5",
+            messages: [{ role: "user", content: `hop ${i}` }],
+            stream: true,
+          });
+          for await (const _c of s) {
+            // drain
+          }
+        }
+      }),
+    CircuitBreakerError
+  );
+  assert.equal(oaiStreamCalls, 2);
+
+  // 3b. Anthropic .stream() maxCostUsd inside withTenant()
+  let antStreamCalls = 0;
+  const antStreamClient = wrapAnthropic(
+    {
+      messages: {
+        create: async () => ({ content: [], usage: { input_tokens: 10, output_tokens: 10 } }),
+        stream() {
+          antStreamCalls += 1;
+          return {
+            async finalMessage() {
+              return {
+                content: [{ type: "text", text: "streamed" }],
+                usage: {
+                  input_tokens: 20_000,
+                  cache_read_input_tokens: 0,
+                  cache_creation_input_tokens: 0,
+                  output_tokens: 5_000, // ~$0.135 on claude-sonnet-4-5 (> $0.12 hard cap)
+                },
+              };
+            },
+          };
+        },
+      },
+    },
+    {
+      client: enfSdk,
+      circuitBreaker: new CircuitBreaker({ degradeAfterCostUsd: 0.05, maxCostUsd: 0.12, maxHops: 10 }),
+    }
+  );
+
+  await assert.rejects(
+    () =>
+      enfSdk.withTenant("t_ant_stream", async () => {
+        const s1 = antStreamClient.messages.stream({
+          model: "claude-sonnet-4-5-20250929",
+          max_tokens: 256,
+          messages: [{ role: "user", content: "stream 1" }],
+        });
+        await s1.finalMessage();
+        // 2nd stream must be blocked BEFORE calling Anthropic
+        antStreamClient.messages.stream({
+          model: "claude-sonnet-4-5-20250929",
+          max_tokens: 256,
+          messages: [{ role: "user", content: "stream 2" }],
+        });
+      }),
+    CircuitBreakerError
+  );
+  assert.equal(antStreamCalls, 1);
+
+  // 3c. Vercel AI SDK doStream degrade + maxCostUsd inside withTenant()
+  const vercelStreamModels = [];
+  const makeStreamModel = (modelId) => ({
+    modelId,
+    async doGenerate() {
+      return { text: "ok", usage: { inputTokens: 10, outputTokens: 10 } };
+    },
+    async doStream() {
+      vercelStreamModels.push(modelId);
+      const stream = new ReadableStream({
+        start(c) {
+          c.enqueue({ type: "text-delta", textDelta: "hi" });
+          c.enqueue({
+            type: "finish",
+            usage: { inputTokens: 100_000, outputTokens: 20_000 }, // $0.325 on gpt-5, $0.065 on gpt-5-mini
+          });
+          c.close();
+        },
+      });
+      return { stream };
+    },
+  });
+
+  const wrappedStreamModel = wrapVercelModel(makeStreamModel("gpt-5"), {
+    client: enfSdk,
+    circuitBreaker: new CircuitBreaker({
+      degradeAfterCostUsd: 0.1,
+      maxCostUsd: 0.38,
+      maxHops: 10,
+    }),
+    resolveFallbackModel: (id) => makeStreamModel(id),
+  });
+
+  await assert.rejects(
+    () =>
+      enfSdk.withTenant("t_vercel_stream", async () => {
+        for (let i = 0; i < 3; i++) {
+          const res = await wrappedStreamModel.doStream({ prompt: `stream ${i}` });
+          const reader = res.stream.getReader();
+          while (!(await reader.read()).done) {
+            // drain
+          }
+        }
+      }),
+    CircuitBreakerError
+  );
+  assert.deepEqual(vercelStreamModels, ["gpt-5", "gpt-5-mini"]);
+});
