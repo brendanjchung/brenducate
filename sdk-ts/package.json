@@ -1,6 +1,6 @@
 {
   "name": "brenducate",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "In-process OpenAI, Anthropic, & Vercel AI SDK margin guardrails: per-tenant spend caps, same-family Smart Degradation, and <1ms loop interception with zero proxy latency.",
   "keywords": [
     "ai",
@@ -19,7 +19,7 @@
   "homepage": "https://www.brenducate.com",
   "repository": {
     "type": "git",
-    "url": "https://github.com/brendanjchung/brenducate.git",
+    "url": "git+https://github.com/brendanjchung/brenducate.git",
     "directory": "sdk-ts"
   },
   "bugs": {
@@ -27,11 +27,16 @@
   },
   "author": "Brendan Chung <brendan@brenducate.com>",
   "license": "MIT",
-  "main": "./dist/cjs/index.js",
-  "module": "./dist/esm/index.js",
+  "main": "./dist/cjs/index.node.js",
+  "module": "./dist/esm/index.node.js",
   "types": "./dist/esm/index.d.ts",
   "exports": {
     ".": {
+      "node": {
+        "types": "./dist/esm/index.node.d.ts",
+        "import": "./dist/esm/index.node.js",
+        "require": "./dist/cjs/index.node.js"
+      },
       "types": "./dist/esm/index.d.ts",
       "import": "./dist/esm/index.js",
       "require": "./dist/cjs/index.js"
@@ -42,7 +47,12 @@
     "README.md",
     "LICENSE"
   ],
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/esm/index.node.js",
+    "./dist/cjs/index.node.js",
+    "./dist/esm/registerNodeContext.js",
+    "./dist/cjs/registerNodeContext.js"
+  ],
   "engines": {
     "node": ">=18.0.0"
   },

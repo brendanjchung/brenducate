@@ -268,21 +268,27 @@ class Brenducate:
         if not ctx:
             return
 
-        ctx.state.record_hop(
-            breaker=ctx.breaker,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cached_input_tokens=cached_input_tokens,
-            cache_creation_tokens=cache_creation_tokens,
-            reasoning_tokens=reasoning_tokens,
-            cost_usd=cost_usd,
-            tool_call_str=tool_call_str,
-            step_type=step_type,
-            title=title,
-            content=content,
-            model_for_cost=ctx.state.degraded_model or ctx.model,
-            tenant_id=ctx.tenant_id,
-        )
+        prev_cost = ctx.state.cost_usd
+        try:
+            ctx.state.record_hop(
+                breaker=ctx.breaker,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cached_input_tokens=cached_input_tokens,
+                cache_creation_tokens=cache_creation_tokens,
+                reasoning_tokens=reasoning_tokens,
+                cost_usd=cost_usd,
+                tool_call_str=tool_call_str,
+                step_type=step_type,
+                title=title,
+                content=content,
+                model_for_cost=ctx.state.degraded_model or ctx.model,
+                tenant_id=ctx.tenant_id,
+            )
+        finally:
+            delta = ctx.state.cost_usd - prev_cost
+            if delta > 0:
+                self._client.policy_store.record_local_spend(ctx.tenant_id, delta)
 
     def monitor(
         self,
@@ -397,7 +403,7 @@ class Brenducate:
 
         try:
             result = fn(*args, **kwargs)
-            self._auto_detect_usage(result, state, state.degraded_model or model)
+            self._auto_detect_usage(result, state, state.degraded_model or model, effective_tenant)
         except CircuitBreakerException as e:
             status = "BUDGET_BLOCKED" if "daily" in e.reason.lower() or "blocked" in e.reason.lower() else "CIRCUIT_KILLED"
             exception = e
@@ -472,7 +478,7 @@ class Brenducate:
 
         try:
             result = await fn(*args, **kwargs)
-            self._auto_detect_usage(result, state, state.degraded_model or model)
+            self._auto_detect_usage(result, state, state.degraded_model or model, effective_tenant)
         except CircuitBreakerException as e:
             status = "BUDGET_BLOCKED" if "daily" in e.reason.lower() or "blocked" in e.reason.lower() else "CIRCUIT_KILLED"
             exception = e
@@ -508,7 +514,9 @@ class Brenducate:
             raise exception
         return result
 
-    def _auto_detect_usage(self, result: Any, state: ExecutionState, model: str) -> None:
+    def _auto_detect_usage(
+        self, result: Any, state: ExecutionState, model: str, tenant_id: str = "default"
+    ) -> None:
         if state.total_tokens > 0:
             return
         usage = getattr(result, "usage", None) if not isinstance(result, dict) else result.get("usage")
@@ -527,7 +535,10 @@ class Brenducate:
         if in_tok or out_tok:
             state.input_tokens += in_tok
             state.output_tokens += out_tok
-            state.cost_usd += calculate_token_cost(model, in_tok, out_tok)
+            added_cost = calculate_token_cost(model, in_tok, out_tok)
+            state.cost_usd += added_cost
+            if added_cost > 0:
+                self._client.policy_store.record_local_spend(tenant_id, added_cost)
             if state.hops == 0:
                 state.hops = 1
 
@@ -554,7 +565,6 @@ class Brenducate:
         guardrail_reason: Optional[str],
         circuit_tripped: bool,
     ) -> None:
-        self._client.policy_store.record_local_spend(tenant_id, state.cost_usd)
         shipped_prompt = self.redact_text(prompt)[:500]
         shipped_steps = (
             state.steps

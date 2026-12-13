@@ -11,6 +11,7 @@ from collections import deque
 import sys
 import threading
 import time
+import uuid
 import weakref
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
@@ -27,17 +28,56 @@ class PolicyStore:
         self._lock = threading.Lock()
         self.policy: Dict[str, Any] = {}
         self.tenants: Dict[str, Dict[str, Any]] = {}
+        self.period_date: Optional[str] = None
+        # Unacknowledged local spend (queued, retrying, or in-flight).
+        # Intentionally preserved across same-day GET /v1/policies/sync polls!
         self.local_spend_delta: Dict[str, float] = {}
+        # Spend acked by a 2xx ingest response that omitted `tenants`; cleared on next sync.
+        self.acked_pending_sync: Dict[str, float] = {}
         self.last_sync_at: float = 0.0
+
+    def _handle_period_rollover_locked(self, incoming_date: Optional[str]) -> bool:
+        if not incoming_date or not isinstance(incoming_date, str):
+            return False
+        rolled_over = bool(self.period_date and incoming_date > self.period_date)
+        if rolled_over:
+            self.tenants.clear()
+            self.local_spend_delta.clear()
+            self.acked_pending_sync.clear()
+        if not self.period_date or incoming_date >= self.period_date:
+            self.period_date = incoming_date
+        return rolled_over
+
+    def _merge_tenant_locked(self, tid: str, incoming: Dict[str, Any], rolled_over: bool) -> None:
+        prev = None if rolled_over else self.tenants.get(tid)
+        spent = max(
+            float((prev or {}).get("spent_today_usd", 0.0) or 0.0),
+            float(incoming.get("spent_today_usd", 0.0) or 0.0),
+        )
+        merged = dict(incoming)
+        merged["spent_today_usd"] = spent
+        self.tenants[tid] = merged
 
     def apply_sync_payload(self, data: Dict[str, Any]) -> None:
         with self._lock:
             if isinstance(data.get("policy"), dict):
                 self.policy = dict(data["policy"])
+            rolled_over = self._handle_period_rollover_locked(data.get("period_date"))
             if isinstance(data.get("tenants"), dict):
-                self.tenants = dict(data["tenants"])
-                # Server state now reflects prior flushed spend; reset optimistic delta
-                self.local_spend_delta.clear()
+                next_tenants: Dict[str, Dict[str, Any]] = {}
+                for tid, incoming in data["tenants"].items():
+                    if not isinstance(incoming, dict):
+                        continue
+                    prev = None if rolled_over else self.tenants.get(tid)
+                    merged = dict(incoming)
+                    merged["spent_today_usd"] = max(
+                        float((prev or {}).get("spent_today_usd", 0.0) or 0.0),
+                        float(incoming.get("spent_today_usd", 0.0) or 0.0),
+                    )
+                    next_tenants[tid] = merged
+                self.tenants = next_tenants
+                # Clear only previously acked spend; preserve unacknowledged local spend!
+                self.acked_pending_sync.clear()
             self.last_sync_at = time.monotonic()
 
     def record_local_spend(self, tenant_id: str, cost_usd: float) -> None:
@@ -50,24 +90,37 @@ class PolicyStore:
 
     def apply_ingest_sync(
         self,
-        data: Dict[str, Any],
+        data: Optional[Dict[str, Any]],
         flushed_spend_by_tenant: Dict[str, float],
     ) -> None:
         """Merge authoritative tenant spend & policy piggybacked on 202 ingest responses."""
         with self._lock:
-            if isinstance(data.get("policy"), dict):
-                self.policy = dict(data["policy"])
-            tenants = data.get("tenants")
-            if isinstance(tenants, dict):
+            payload = data if isinstance(data, dict) else {}
+            if isinstance(payload.get("policy"), dict):
+                self.policy = dict(payload["policy"])
+            rolled_over = self._handle_period_rollover_locked(payload.get("period_date"))
+            tenants = payload.get("tenants")
+            has_tenants = isinstance(tenants, dict)
+            if has_tenants:
                 for tid, state in tenants.items():
                     if isinstance(state, dict):
-                        self.tenants[tid] = state
-                    flushed = float(flushed_spend_by_tenant.get(tid, 0.0) or 0.0)
-                    if flushed > 0:
-                        self.local_spend_delta[tid] = max(
-                            0.0, self.local_spend_delta.get(tid, 0.0) - flushed
-                        )
+                        self._merge_tenant_locked(tid, state, rolled_over)
+                        self.acked_pending_sync.pop(tid, None)
                 self.last_sync_at = time.monotonic()
+
+            for tid, flushed_raw in flushed_spend_by_tenant.items():
+                flushed = float(flushed_raw or 0.0)
+                if flushed <= 0:
+                    continue
+                remaining = max(0.0, self.local_spend_delta.get(tid, 0.0) - flushed)
+                if remaining <= 1e-9:
+                    self.local_spend_delta.pop(tid, None)
+                else:
+                    self.local_spend_delta[tid] = remaining
+                if not has_tenants or tid not in tenants:
+                    self.acked_pending_sync[tid] = (
+                        self.acked_pending_sync.get(tid, 0.0) + flushed
+                    )
 
     def check_tenant(
         self,
@@ -82,8 +135,10 @@ class PolicyStore:
         with self._lock:
             tenant_info = self.tenants.get(tenant_id, {})
             override = tenant_info.get("override_mode", "auto")
-            spent_today = float(tenant_info.get("spent_today_usd", 0.0)) + float(
-                self.local_spend_delta.get(tenant_id, 0.0)
+            spent_today = (
+                float(tenant_info.get("spent_today_usd", 0.0))
+                + float(self.local_spend_delta.get(tenant_id, 0.0))
+                + float(self.acked_pending_sync.get(tenant_id, 0.0))
             )
             policy = self.policy
             daily_cap = float(policy.get("tenant_daily_cap_usd", 0.0) or 0.0)
@@ -204,7 +259,7 @@ class BrenducateClient:
         self._headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
-            "User-Agent": "brenducate-sdk/0.2.4",
+            "User-Agent": "brenducate-sdk/0.2.5",
         }
         self._max_queue_size = max(1, max_queue_size)
         self._queue: Deque[Dict[str, Any]] = deque(maxlen=self._max_queue_size)
@@ -244,12 +299,16 @@ class BrenducateClient:
     def send_trace(self, payload: Dict[str, Any]) -> None:
         """
         Enqueue trace for background delivery in <0.1ms.
+        Assigns a stable client-generated UUID `event_id` for idempotent retries.
         No-op in offline/local-only mode (when no api_key is configured).
         """
         if self.offline:
             return
+        item = dict(payload)
+        if not item.get("event_id"):
+            item["event_id"] = str(uuid.uuid4())
         with self._queue_lock:
-            self._queue.append(payload)
+            self._queue.append(item)
 
     def _drain_batch(self, max_items: int = 50) -> List[Dict[str, Any]]:
         batch: List[Dict[str, Any]] = []
@@ -274,12 +333,14 @@ class BrenducateClient:
             for item in batch:
                 tid = str(item.get("tenant_id") or "default")
                 flushed_spend[tid] = flushed_spend.get(tid, 0.0) + float(item.get("cost_usd", 0.0) or 0.0)
+            data: Optional[Dict[str, Any]] = None
             try:
-                data = res.json()
-                if isinstance(data, dict):
-                    self.policy_store.apply_ingest_sync(data, flushed_spend)
+                parsed = res.json()
+                if isinstance(parsed, dict):
+                    data = parsed
             except Exception:
                 pass
+            self.policy_store.apply_ingest_sync(data, flushed_spend)
             return "accepted"
 
         if res.status_code in (408, 429) or res.status_code >= 500:

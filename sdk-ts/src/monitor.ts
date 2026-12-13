@@ -248,20 +248,28 @@ export class Brenducate {
             reasoningTokens: options.reasoningTokens ?? 0,
           });
 
-    ctx.state.recordHop({
-      breaker: ctx.breaker,
-      inputTokens: options.inputTokens ?? 0,
-      cachedInputTokens: options.cachedInputTokens ?? 0,
-      cacheCreationTokens: options.cacheCreationTokens ?? 0,
-      outputTokens: options.outputTokens ?? 0,
-      reasoningTokens: options.reasoningTokens ?? 0,
-      costUsd: cost,
-      toolCallStr: options.toolCallStr ?? null,
-      stepType: options.stepType ?? "tool",
-      title: options.title,
-      content: options.content,
-      tenantId: ctx.tenantId,
-    });
+    const prevCost = ctx.state.costUsd;
+    try {
+      ctx.state.recordHop({
+        breaker: ctx.breaker,
+        inputTokens: options.inputTokens ?? 0,
+        cachedInputTokens: options.cachedInputTokens ?? 0,
+        cacheCreationTokens: options.cacheCreationTokens ?? 0,
+        outputTokens: options.outputTokens ?? 0,
+        reasoningTokens: options.reasoningTokens ?? 0,
+        costUsd: cost,
+        toolCallStr: options.toolCallStr ?? null,
+        stepType: options.stepType ?? "tool",
+        title: options.title,
+        content: options.content,
+        tenantId: ctx.tenantId,
+      });
+    } finally {
+      const delta = ctx.state.costUsd - prevCost;
+      if (delta > 0) {
+        this._client.policyStore.recordLocalSpend(ctx.tenantId, delta);
+      }
+    }
   }
 
   /**

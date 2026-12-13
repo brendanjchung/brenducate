@@ -57,6 +57,13 @@ export {
   type TokenUsage,
 } from "./pricing.js";
 
+export {
+  GuardedFallbackContextStore,
+  UnsupportedRuntimeError,
+  hasNativeAsyncContext,
+  type AsyncContextStore,
+} from "./context.js";
+
 export { wrapOpenAI, type WrapOpenAIOptions } from "./integrations/openai.js";
 export { wrapAnthropic, type WrapAnthropicOptions } from "./integrations/anthropic.js";
 export {

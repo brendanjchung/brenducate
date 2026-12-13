@@ -198,7 +198,7 @@ except CircuitBreakerException as exc:
 
 | Runtime | Package | Supported Clients &amp; Features |
 | :--- | :--- | :--- |
-| **TypeScript / Next.js** | [`brenducate`](https://www.npmjs.com/package/brenducate) (`sdk-ts/`) | `openai` (Chat &amp; Responses API, streaming), `@anthropic-ai/sdk` (`.create` &amp; `.stream`), Vercel AI SDK (`brenducateMiddleware` / `wrapVercelModel`), `AsyncLocalStorage` tenant scoping, `flush()` for `after()` / `waitUntil()` |
+| **TypeScript / Next.js** | [`brenducate`](https://www.npmjs.com/package/brenducate) (`sdk-ts/`) | `openai` (Chat &amp; Responses API, streaming), `@anthropic-ai/sdk` (`.create` &amp; `.stream`), Vercel AI SDK (`brenducateMiddleware` / `wrapVercelModel`), native `AsyncLocalStorage` tenant scoping (Node 18+ ESM/CJS &amp; Vercel Edge; throws `UnsupportedRuntimeError` on concurrent async calls in runtimes without `AsyncLocalStorage`), idempotent `event_id` retries, `flush()` for `after()` / `waitUntil()` |
 | **Python 3.9+** | [`brenducate-sdk`](https://pypi.org/project/brenducate-sdk/) (`sdk/`) | `OpenAI`, `AsyncOpenAI` (Chat &amp; Responses API, streaming), `Anthropic`, `AsyncAnthropic`, `ContextVar` tenant scoping, `flush()` / `aflush()` for AWS Lambda &amp; Modal |
 
 <details>

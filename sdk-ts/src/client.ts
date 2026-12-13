@@ -34,6 +34,7 @@ export interface PolicySyncPayload {
 }
 
 export interface IngestTracePayload {
+  event_id?: string;
   tenant_id: string;
   agent_id: string;
   original_model: string;
@@ -62,19 +63,93 @@ export interface TenantDecision {
   reason: string | null;
 }
 
+export function generateEventId(): string {
+  try {
+    const c = (
+      globalThis as {
+        crypto?: {
+          randomUUID?: () => string;
+          getRandomValues?: (arr: Uint8Array) => Uint8Array;
+        };
+      }
+    ).crypto;
+    if (c && typeof c.randomUUID === "function") {
+      return c.randomUUID();
+    }
+    if (c && typeof c.getRandomValues === "function") {
+      const bytes = new Uint8Array(16);
+      c.getRandomValues(bytes);
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    }
+  } catch {
+    // Fall through to Math.random UUID v4 format
+  }
+  const part = () => Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, "0");
+  return `${part()}-${part().slice(0, 4)}-4${part().slice(0, 3)}-a${part().slice(0, 3)}-${part()}${part().slice(0, 4)}`;
+}
+
 export class PolicyStore {
   public policy: SyncedGuardrailPolicy = {};
   public tenants: Record<string, SyncedTenantState> = {};
+  public periodDate: string | null = null;
+  /** Unacknowledged local spend (queued, retrying, or in-flight). Never wiped by same-day policy polls. */
   public localSpendDelta: Record<string, number> = {};
+  /** Spend acked by a 2xx ingest response that omitted a `tenants` snapshot; cleared on next sync. */
+  public ackedPendingSync: Record<string, number> = {};
   public lastSyncAt = 0;
+
+  private handlePeriodRollover(incomingDate?: string | null): boolean {
+    if (!incomingDate || typeof incomingDate !== "string") return false;
+    const rolledOver = Boolean(this.periodDate && incomingDate > this.periodDate);
+    if (rolledOver) {
+      this.tenants = {};
+      this.localSpendDelta = {};
+      this.ackedPendingSync = {};
+    }
+    if (!this.periodDate || incomingDate >= this.periodDate) {
+      this.periodDate = incomingDate;
+    }
+    return rolledOver;
+  }
+
+  private mergeTenantSnapshot(tid: string, incoming: SyncedTenantState, rolledOver: boolean): void {
+    const prev = rolledOver ? undefined : this.tenants[tid];
+    const spent = Math.max(
+      Number(prev?.spent_today_usd ?? 0),
+      Number(incoming.spent_today_usd ?? 0)
+    );
+    this.tenants[tid] = {
+      spent_today_usd: spent,
+      status: incoming.status,
+      override_mode: incoming.override_mode,
+    };
+  }
 
   applySyncPayload(data: PolicySyncPayload): void {
     if (data.policy && typeof data.policy === "object") {
       this.policy = { ...data.policy };
     }
+    const rolledOver = this.handlePeriodRollover(data.period_date);
     if (data.tenants && typeof data.tenants === "object") {
-      this.tenants = { ...data.tenants };
-      this.localSpendDelta = {};
+      const nextTenants: Record<string, SyncedTenantState> = {};
+      for (const [tid, incoming] of Object.entries(data.tenants)) {
+        const prev = rolledOver ? undefined : this.tenants[tid];
+        nextTenants[tid] = {
+          spent_today_usd: Math.max(
+            Number(prev?.spent_today_usd ?? 0),
+            Number(incoming.spent_today_usd ?? 0)
+          ),
+          status: incoming.status,
+          override_mode: incoming.override_mode,
+        };
+      }
+      this.tenants = nextTenants;
+      // Server snapshot includes everything previously acknowledged; clear only ackedPendingSync.
+      // Unacknowledged spend (`localSpendDelta`) is intentionally preserved until its batch is acked!
+      this.ackedPendingSync = {};
     }
     this.lastSyncAt = Date.now();
   }
@@ -85,24 +160,37 @@ export class PolicyStore {
   }
 
   applyIngestSync(
-    data: PolicySyncPayload,
+    data: PolicySyncPayload | null | undefined,
     flushedSpendByTenant: Record<string, number>
   ): void {
-    if (data.policy && typeof data.policy === "object") {
+    if (data?.policy && typeof data.policy === "object") {
       this.policy = { ...data.policy };
     }
-    if (data.tenants && typeof data.tenants === "object") {
-      for (const [tid, state] of Object.entries(data.tenants)) {
-        this.tenants[tid] = state;
-        const flushed = flushedSpendByTenant[tid] ?? 0;
-        if (flushed > 0) {
-          this.localSpendDelta[tid] = Math.max(
-            0,
-            (this.localSpendDelta[tid] ?? 0) - flushed
-          );
-        }
+    const rolledOver = this.handlePeriodRollover(data?.period_date);
+    const serverTenants =
+      data?.tenants && typeof data.tenants === "object" ? data.tenants : null;
+
+    if (serverTenants) {
+      for (const [tid, state] of Object.entries(serverTenants)) {
+        this.mergeTenantSnapshot(tid, state, rolledOver);
+        delete this.ackedPendingSync[tid];
       }
       this.lastSyncAt = Date.now();
+    }
+
+    for (const [tid, flushed] of Object.entries(flushedSpendByTenant)) {
+      if (flushed <= 0) continue;
+      const remaining = Math.max(0, (this.localSpendDelta[tid] ?? 0) - flushed);
+      if (remaining <= 1e-9) {
+        delete this.localSpendDelta[tid];
+      } else {
+        this.localSpendDelta[tid] = remaining;
+      }
+      // If the 2xx response did not include an updated server total for this tenant,
+      // keep the acked spend in `ackedPendingSync` until the next `GET /v1/policies/sync`.
+      if (!serverTenants || !(tid in serverTenants)) {
+        this.ackedPendingSync[tid] = (this.ackedPendingSync[tid] ?? 0) + flushed;
+      }
     }
   }
 
@@ -114,7 +202,9 @@ export class PolicyStore {
     const info = this.tenants[tenantId];
     const override = info?.override_mode ?? "auto";
     const spentToday =
-      Number(info?.spent_today_usd ?? 0) + Number(this.localSpendDelta[tenantId] ?? 0);
+      Number(info?.spent_today_usd ?? 0) +
+      Number(this.localSpendDelta[tenantId] ?? 0) +
+      Number(this.ackedPendingSync[tenantId] ?? 0);
     const dailyCap = Number(this.policy.tenant_daily_cap_usd ?? 0);
     const dailyDegrade = Number(this.policy.tenant_daily_degrade_usd ?? 0);
     const syncedMap = this.policy.model_fallback_map ?? {};
@@ -232,7 +322,7 @@ export class BrenducateClient {
     this.headers = {
       Authorization: `Bearer ${this.apiKey}`,
       "Content-Type": "application/json",
-      "User-Agent": "brenducate-ts/0.2.4",
+      "User-Agent": "brenducate-ts/0.2.5",
     };
 
     if (!this.offline && options.enableBackgroundSync !== false) {
@@ -264,10 +354,13 @@ export class BrenducateClient {
 
   sendTrace(payload: IngestTracePayload): void {
     if (this.offline) return;
+    const item: IngestTracePayload = payload.event_id
+      ? payload
+      : { ...payload, event_id: generateEventId() };
     if (this.queue.length >= this.maxQueueSize) {
       this.queue.shift(); // Fail-open drop oldest
     }
-    this.queue.push(payload);
+    this.queue.push(item);
   }
 
   get queuedCount(): number {
@@ -337,14 +430,16 @@ export class BrenducateClient {
           flushedSpendByTenant[tid] =
             (flushedSpendByTenant[tid] ?? 0) + Number(item.cost_usd ?? 0);
         }
+        let data: PolicySyncPayload | null = null;
         try {
-          const data = (await res.json()) as PolicySyncPayload | null;
-          if (data && typeof data === "object") {
-            this.policyStore.applyIngestSync(data, flushedSpendByTenant);
+          const parsed = (await res.json()) as PolicySyncPayload | null;
+          if (parsed && typeof parsed === "object") {
+            data = parsed;
           }
         } catch {
           // Empty or non-JSON 2xx body is still accepted
         }
+        this.policyStore.applyIngestSync(data, flushedSpendByTenant);
         return "accepted";
       }
 

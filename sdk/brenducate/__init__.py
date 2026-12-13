@@ -35,7 +35,7 @@ from .pricing import (
     resolve_step_down_model,
 )
 
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 __all__ = [
     "Brenducate",
     "AgentPulse",

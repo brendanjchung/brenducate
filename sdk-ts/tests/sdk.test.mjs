@@ -7,18 +7,21 @@ import {
   CircuitBreaker,
   CircuitBreakerError,
   ExecutionState,
+  GuardedFallbackContextStore,
   TenantBudgetExceededError,
+  UnsupportedRuntimeError,
   brenducateMiddleware,
   calculateCost,
   calculateDegradationSavings,
   extractAnthropicUsage,
   extractOpenAIUsage,
   extractVercelUsage,
+  hasNativeAsyncContext,
   resolveStepDownModel,
   wrapAnthropic,
   wrapOpenAI,
   wrapVercelModel,
-} from "../dist/esm/index.js";
+} from "../dist/esm/index.node.js";
 
 function createMockFetch() {
   const requests = [];
@@ -1112,4 +1115,252 @@ test("9. Quickstart withTenant() per-run breakers, reliable HTTP flush/retry, & 
   }
   assert.equal(worker._client.queuedCount, 0);
   assert.ok(warnings.some((w) => w.includes("HTTP 402")));
+});
+
+test("10. Node 18/20 ESM AsyncLocalStorage, fail-loud concurrent fallback, unacked spend sync, & stable event_id", async () => {
+  // 10a. Node entrypoint must keep native AsyncLocalStorage even without process.getBuiltinModule (Node 18 / early Node 20 ESM)
+  const origGetBuiltin = process.getBuiltinModule;
+  try {
+    Object.defineProperty(process, "getBuiltinModule", {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    assert.equal(hasNativeAsyncContext(), true);
+
+    const sdk = new Brenducate();
+    const seen = [];
+    await Promise.all([
+      sdk.withTenant("tenant_one", async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        seen.push(["one", Brenducate.getCurrentTenantId()]);
+      }),
+      sdk.withTenant("tenant_two", async () => {
+        await new Promise((r) => setTimeout(r, 5));
+        seen.push(["two", Brenducate.getCurrentTenantId()]);
+      }),
+    ]);
+    assert.deepEqual(
+      Object.fromEntries(seen),
+      { one: "tenant_one", two: "tenant_two" }
+    );
+  } finally {
+    Object.defineProperty(process, "getBuiltinModule", {
+      value: origGetBuiltin,
+      configurable: true,
+      writable: true,
+    });
+  }
+
+  // Verify CJS Node entrypoint loads cleanly too
+  const req = createRequire(import.meta.url);
+  const cjsNode = req("../dist/cjs/index.node.js");
+  assert.equal(cjsNode.hasNativeAsyncContext(), true);
+
+  // Verify Edge-style globalThis.AsyncLocalStorage resolution (when node:async_hooks is absent)
+  const { resolveAsyncLocalStorageCtor, registerAsyncLocalStorage } = await import(
+    "../dist/esm/context.js"
+  );
+  const savedRegistered = resolveAsyncLocalStorageCtor();
+  class FakeEdgeALS {
+    getStore() {
+      return undefined;
+    }
+    run(_v, fn) {
+      return fn();
+    }
+  }
+  const origGlobalALS = globalThis.AsyncLocalStorage;
+  try {
+    registerAsyncLocalStorage(null);
+    globalThis.AsyncLocalStorage = FakeEdgeALS;
+    assert.equal(resolveAsyncLocalStorageCtor(), FakeEdgeALS);
+  } finally {
+    if (origGlobalALS === undefined) {
+      delete globalThis.AsyncLocalStorage;
+    } else {
+      globalThis.AsyncLocalStorage = origGlobalALS;
+    }
+    registerAsyncLocalStorage(savedRegistered);
+  }
+
+  // 10b. GuardedFallbackContextStore allows sequential async calls, rejects overlapping concurrent async calls loudly
+  const fallback = new GuardedFallbackContextStore();
+  const seq1 = await fallback.run("seq_a", async () => {
+    await new Promise((r) => setTimeout(r, 5));
+    return fallback.getStore();
+  });
+  assert.equal(seq1, "seq_a");
+  assert.equal(fallback.getStore(), undefined);
+
+  let releaseA;
+  const gateA = new Promise((r) => {
+    releaseA = r;
+  });
+  const reqA = fallback.run("customer_A", async () => {
+    await gateA;
+    return fallback.getStore();
+  });
+  // Overlapping concurrent Request B must throw UnsupportedRuntimeError and NOT corrupt Request A
+  assert.throws(
+    () =>
+      fallback.run("customer_B", async () => {
+        return fallback.getStore();
+      }),
+    UnsupportedRuntimeError
+  );
+  releaseA();
+  assert.equal(await reqA, "customer_A");
+  assert.equal(fallback.getStore(), undefined);
+
+  // 10c. Unacknowledged local spend must NOT be wiped by GET /v1/policies/sync, and retries must reuse exact event_id
+  let ingestMode = "503";
+  const seenEventIds = [];
+  let serverTodaySpend = 0;
+  let syncDate = "2026-12-12";
+
+  const mockFetch = async (url, init = {}) => {
+    if (String(url).endsWith("/v1/policies/sync")) {
+      return new Response(
+        JSON.stringify({
+          policy: {
+            tenant_daily_degrade_usd: 0.1,
+            tenant_daily_cap_usd: 0.25,
+          },
+          period_date: syncDate,
+          tenants: serverTodaySpend > 0
+            ? {
+                sticky_tenant: {
+                  spent_today_usd: serverTodaySpend,
+                  status: serverTodaySpend >= 0.25 ? "blocked" : "ok",
+                  override_mode: "auto",
+                },
+              }
+            : {},
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    const payload = JSON.parse(init.body);
+    seenEventIds.push(payload.event_id);
+    if (ingestMode === "503") {
+      return new Response("temporary outage", { status: 503 });
+    }
+    serverTodaySpend += Number(payload.cost_usd || 0);
+    return new Response(
+      JSON.stringify({
+        status: "accepted",
+        period_date: syncDate,
+        policy: {
+          tenant_daily_degrade_usd: 0.1,
+          tenant_daily_cap_usd: 0.25,
+        },
+        tenants: {
+          sticky_tenant: {
+            spent_today_usd: Number(serverTodaySpend.toFixed(6)),
+            status: serverTodaySpend >= 0.25 ? "blocked" : "ok",
+            override_mode: "auto",
+          },
+        },
+      }),
+      { status: 202, headers: { "content-type": "application/json" } }
+    );
+  };
+
+  const sentinel = new Brenducate({
+    apiKey: "br_live_sync_test",
+    enableBackgroundSync: false,
+    fetch: mockFetch,
+  });
+  await sentinel.syncPoliciesNow();
+
+  const client = wrapOpenAI(
+    {
+      chat: {
+        completions: {
+          async create() {
+            return {
+              choices: [{ message: { content: "expensive turn" } }],
+              usage: { prompt_tokens: 100_000, completion_tokens: 20_000 }, // ~$0.325 on gpt-5 (> $0.25 daily cap)
+            };
+          },
+        },
+      },
+    },
+    { client: sentinel }
+  );
+
+  // Turn 1 incurs ~$0.325 locally
+  await sentinel.withTenant("sticky_tenant", () =>
+    client.chat.completions.create({
+      model: "gpt-5",
+      messages: [{ role: "user", content: "burn budget" }],
+    })
+  );
+
+  // Flush fails with 503 -> trace stays queued, server still has $0
+  assert.equal(await sentinel.flush(500), 0);
+  assert.equal(sentinel._client.queuedCount, 1);
+  assert.equal(seenEventIds.length, 1);
+  assert.ok(seenEventIds[0] && seenEventIds[0].length >= 16);
+
+  // Periodic GET /v1/policies/sync runs and returns $0 from server -> MUST NOT forget unacked $0.325!
+  assert.equal(await sentinel.syncPoliciesNow(), true);
+  assert.ok((sentinel._client.policyStore.localSpendDelta.sticky_tenant ?? 0) >= 0.3);
+
+  // Next call for sticky_tenant MUST STILL be blocked!
+  await assert.rejects(
+    () =>
+      sentinel.withTenant("sticky_tenant", () =>
+        client.chat.completions.create({
+          model: "gpt-5",
+          messages: [{ role: "user", content: "must stay blocked" }],
+        })
+      ),
+    TenantBudgetExceededError
+  );
+
+  // Note: BUDGET_BLOCKED trace ($0) was also queued behind the original trace; flush both now!
+  ingestMode = "202";
+  // Drain one at a time or batch: wait, 2 traces queued -> batch endpoint!
+  // Let's verify both single-retry and batch-retry preserve exact original event_id
+  // First pop the $0 BUDGET_BLOCKED trace? No, let's check both in batch payload!
+  const batchSeen = [];
+  const origMock = sentinel._client["fetchImpl"];
+  sentinel._client["fetchImpl"] = async (url, init = {}) => {
+    if (String(url).endsWith("/v1/telemetry/traces/batch")) {
+      const b = JSON.parse(init.body);
+      for (const t of b.traces) batchSeen.push(t.event_id);
+      for (const t of b.traces) serverTodaySpend += Number(t.cost_usd || 0);
+      return new Response(
+        JSON.stringify({
+          accepted: b.traces.length,
+          period_date: syncDate,
+          policy: { tenant_daily_degrade_usd: 0.1, tenant_daily_cap_usd: 0.25 },
+          tenants: {
+            sticky_tenant: {
+              spent_today_usd: Number(serverTodaySpend.toFixed(6)),
+              status: "blocked",
+              override_mode: "auto",
+            },
+          },
+        }),
+        { status: 202, headers: { "content-type": "application/json" } }
+      );
+    }
+    return origMock(url, init);
+  };
+
+  assert.equal(await sentinel.flush(500), 2);
+  // Retried trace #1 MUST carry the exact same event_id as the failed 503 attempt!
+  assert.equal(batchSeen[0], seenEventIds[0]);
+  assert.equal(sentinel._client.policyStore.localSpendDelta.sticky_tenant, undefined);
+  assert.ok(sentinel._client.policyStore.tenants.sticky_tenant.spent_today_usd >= 0.3);
+
+  // UTC day rollover resets yesterday's spend cleanly
+  syncDate = "2026-12-13";
+  serverTodaySpend = 0;
+  sentinel._client.policyStore.recordLocalSpend("sticky_tenant", 0.5);
+  assert.equal(await sentinel.syncPoliciesNow(), true);
+  assert.equal(sentinel._client.policyStore.localSpendDelta.sticky_tenant, undefined);
 });
