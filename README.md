@@ -55,9 +55,9 @@ flowchart LR
     Dash -.->|"Per-tenant policy sync"| SDK
 ```
 
-1. **Attribute every token to an end customer:** Scope any request or multi-step run with `brenducate.withTenant("acme_corp", ...)` (TS) or `with brenducate.tenant("acme_corp"):` (Python).
+1. **Attribute every token to an end customer:** Scope any request or multi-step run with `brenducate.withTenant("acme_corp", ...)` (TS) or `with brenducate.tenant("acme_corp"):` (Python). Both tenant attribution and all per-run `CircuitBreaker` limits (`degradeAfterCostUsd`, `maxCostUsd`, `maxHops`, `killOnInfiniteLoop`) activate automatically inside that scope—use `brenducate.trace(...)` whenever you want multi-step calls grouped into a single unified dashboard timeline.
 2. **Enforce guardrails locally in `<1ms`:** Fingerprints duplicate tool calls, tracks per-run spend in memory, and steps heavy runs down same-family before the next API request leaves your server.
-3. **Sync cross-worker tenant caps asynchronously:** Connect a Brenducate Cloud API key to enforce daily/monthly per-tenant budgets across serverless functions and workers, view per-customer P&amp;L, trigger Slack alerts, and apply 1-click Force Step-Down or Block overrides without redeploying.
+3. **Sync cross-worker tenant caps automatically:** Connect a Brenducate Cloud API key to enforce daily/monthly per-tenant budgets across serverless functions and workers (authoritative tenant totals piggyback on every `202` flush response plus a 20s background poll), view per-customer P&amp;L, trigger Slack alerts, and apply 1-click Force Step-Down or Block overrides without redeploying.
 
 ---
 
@@ -228,7 +228,7 @@ except CircuitBreakerException as exc:
 - **Zero External Proxy Latency:** Guardrails run in-process (`<1ms`); telemetry ships asynchronously in the background.
 - **Strict Fail-Open Guarantee:** If Brenducate Cloud is unreachable or misconfigured, your production LLM calls continue unaffected.
 - **Metadata-Only Privacy Mode:** Set `capturePrompts: false` (TS), `capture_prompts=False` (Python), or `BRENDUCATE_CAPTURE_PROMPTS=false` to strip all prompt, response, and tool-argument text locally so only `tenant_id`, model IDs, token counts, latency, and spend leave your server.
-- **Enforcement Semantics (Design Tradeoffs):** Spend is metered from provider `usage` after each completed LLM turn—so a single in-flight request can cross a configured cap, and Brenducate immediately halts or degrades all subsequent calls in `<1ms`. Across serverless/multi-worker fleets, Cloud policy snapshots sync asynchronously rather than adding a synchronous DB round-trip to every LLM request, trading strict penny-level atomicity for `0ms` proxy latency and fail-open reliability.
+- **Enforcement Semantics (Design Tradeoffs):** Spend is metered from provider `usage` after each completed LLM turn—so a single in-flight request can cross a configured cap, and Brenducate immediately halts or degrades all subsequent calls in `<1ms`. Across serverless/multi-worker fleets, authoritative Cloud spend totals piggyback on every `202` flush response (converging active workers within ~1–2s) alongside 20s background polling rather than adding a synchronous DB lock to every LLM request, trading strict penny-level atomicity for `0ms` proxy latency and fail-open reliability.
 
 See [SECURITY.md](./SECURITY.md) for full details and vulnerability reporting.
 

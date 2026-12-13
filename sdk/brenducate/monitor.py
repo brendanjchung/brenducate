@@ -41,19 +41,27 @@ _current_tenant_id: contextvars.ContextVar[Optional[str]] = (
     contextvars.ContextVar("_current_tenant_id", default=None)
 )
 
+_current_tenant_state: contextvars.ContextVar[Optional[ExecutionState]] = (
+    contextvars.ContextVar("_current_tenant_state", default=None)
+)
+
 
 class _TenantScope:
-    """Dual sync/async context manager setting active tenant_id."""
+    """Dual sync/async context manager setting active tenant_id and scoped run state."""
 
     def __init__(self, tenant_id: str) -> None:
         self.tenant_id = tenant_id
         self._token: Optional[contextvars.Token] = None
+        self._state_token: Optional[contextvars.Token] = None
 
     def __enter__(self) -> str:
         self._token = _current_tenant_id.set(self.tenant_id)
+        self._state_token = _current_tenant_state.set(ExecutionState())
         return self.tenant_id
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        if self._state_token is not None:
+            _current_tenant_state.reset(self._state_token)
         if self._token is not None:
             _current_tenant_id.reset(self._token)
         return False
@@ -203,6 +211,10 @@ class Brenducate:
             return tid
         ctx = _current_trace_context.get()
         return ctx.tenant_id if ctx else None
+
+    @classmethod
+    def get_current_tenant_state(cls) -> Optional[ExecutionState]:
+        return _current_tenant_state.get()
 
     def tenant(self, tenant_id: str) -> _TenantScope:
         """Bind end-customer `tenant_id` for all nested LLM calls."""

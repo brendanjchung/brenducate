@@ -473,7 +473,8 @@ test("5. Duplicate tool loop breaker (<1ms), fail-open resilience, and CommonJS 
     messages: [{ role: "user", content: "Ping" }],
   });
   assert.equal(res.choices[0].message.content, "Still works offline");
-  assert.equal(await sentinel.flush(200), 1);
+  assert.equal(await sentinel.flush(200), 0);
+  assert.equal(sentinel._client.queuedCount, 1);
 
   // Verify CJS bundle loads cleanly via require()
   const req = createRequire(import.meta.url);
@@ -892,4 +893,223 @@ test("8. Loop detector: catches real 3x identical tool-call loops across non-str
   await brenducate.flush();
   const serialized = JSON.stringify(getShippedTraces());
   assert.ok(!serialized.includes("TOP_SECRET_SSN"), "Raw tool arguments leaked in metadata-only mode");
+});
+
+test("9. Quickstart withTenant() per-run breakers, reliable HTTP flush/retry, & piggybacked cross-worker sync", async () => {
+  // 9a. Offline Quickstart using ONLY withTenant() (NO trace() wrapper) must enforce
+  // Smart Degradation, duplicate tool loop interception, and maxCostUsd caps.
+  const localSdk = new Brenducate();
+  const seenModels = [];
+  const breaker = new CircuitBreaker({
+    degradeAfterCostUsd: 0.1,
+    maxCostUsd: 0.38,
+    maxHops: 6,
+    killOnInfiniteLoop: true,
+    maxDuplicateCalls: 2,
+  });
+
+  const oai = wrapOpenAI(
+    {
+      chat: {
+        completions: {
+          async create(params) {
+            seenModels.push(params.model);
+            return {
+              choices: [
+                {
+                  message: {
+                    content: null,
+                    tool_calls: [
+                      {
+                        type: "function",
+                        function: {
+                          name: "query_db",
+                          arguments: JSON.stringify({ step: seenModels.length }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 100_000, completion_tokens: 20_000 }, // ~$0.325 on gpt-5
+            };
+          },
+        },
+      },
+    },
+    { client: localSdk, circuitBreaker: breaker }
+  );
+
+  // Degrade + hard cost cap inside withTenant()
+  await assert.rejects(
+    () =>
+      localSdk.withTenant("acme_quickstart", async () => {
+        await oai.chat.completions.create({
+          model: "gpt-5",
+          messages: [{ role: "user", content: "step 1" }],
+        });
+        await oai.chat.completions.create({
+          model: "gpt-5",
+          messages: [{ role: "user", content: "step 2" }],
+        });
+        await oai.chat.completions.create({
+          model: "gpt-5",
+          messages: [{ role: "user", content: "step 3" }],
+        });
+      }),
+    CircuitBreakerError
+  );
+  assert.deepEqual(seenModels, ["gpt-5", "gpt-5-mini"]);
+
+  // Duplicate tool loop inside Vercel wrapVercelModel + withTenant() (without trace())
+  let stuckCalls = 0;
+  const stuckVercel = wrapVercelModel(
+    {
+      modelId: "gpt-5",
+      async doGenerate() {
+        stuckCalls += 1;
+        return {
+          text: "",
+          toolCalls: [{ toolName: "fetch_row", args: { id: 99 } }],
+          usage: { inputTokens: 100, outputTokens: 20 },
+        };
+      },
+      async doStream() {
+        return { stream: new ReadableStream({ start(c) { c.close(); } }) };
+      },
+    },
+    {
+      client: localSdk,
+      circuitBreaker: new CircuitBreaker({
+        degradeAfterCostUsd: null,
+        maxCostUsd: 5.0,
+        maxHops: 10,
+        killOnInfiniteLoop: true,
+        maxDuplicateCalls: 2,
+      }),
+    }
+  );
+
+  await assert.rejects(
+    () =>
+      localSdk.withTenant("acme_loop", async () => {
+        for (let i = 0; i < 4; i++) {
+          await stuckVercel.doGenerate({ prompt: `Try ${i}` });
+        }
+      }),
+    CircuitBreakerError
+  );
+  assert.equal(stuckCalls, 3);
+
+  // 9b. Reliable flush() retries on 503, drops/warns on 402, & applies piggybacked tenant sync on 202
+  let mode = "503";
+  const mockFetch = async (url) => {
+    if (String(url).endsWith("/v1/policies/sync")) {
+      return new Response(
+        JSON.stringify({
+          policy: {
+            tenant_daily_degrade_usd: 5.0,
+            tenant_daily_cap_usd: 25.0,
+          },
+          tenants: {},
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    if (mode === "503") {
+      return new Response("upstream down", { status: 503 });
+    }
+    if (mode === "402") {
+      return new Response(JSON.stringify({ detail: "Plan tenant limit" }), {
+        status: 402,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        status: "accepted",
+        policy: {
+          tenant_daily_degrade_usd: 5.0,
+          tenant_daily_cap_usd: 25.0,
+        },
+        tenants: {
+          shared_tenant: {
+            spent_today_usd: 30.0,
+            status: "blocked",
+            override_mode: "auto",
+          },
+        },
+      }),
+      { status: 202, headers: { "content-type": "application/json" } }
+    );
+  };
+
+  const worker = new Brenducate({
+    apiKey: "br_live_worker",
+    enableBackgroundSync: false,
+    fetch: mockFetch,
+  });
+  await worker.syncPoliciesNow();
+
+  const wClient = wrapOpenAI(
+    {
+      chat: {
+        completions: {
+          async create() {
+            return {
+              choices: [{ message: { content: "ok" } }],
+              usage: { prompt_tokens: 100, completion_tokens: 20 },
+            };
+          },
+        },
+      },
+    },
+    { client: worker }
+  );
+
+  await worker.withTenant("shared_tenant", () =>
+    wClient.chat.completions.create({
+      model: "gpt-5",
+      messages: [{ role: "user", content: "hi" }],
+    })
+  );
+
+  // 503 must NOT drop queue or count as flushed
+  assert.equal(await worker.flush(500), 0);
+  assert.equal(worker._client.queuedCount, 1);
+
+  // 202 succeeds, drains queue, and piggybacked tenants state blocks next call immediately
+  mode = "202";
+  assert.equal(await worker.flush(500), 1);
+  assert.equal(worker._client.queuedCount, 0);
+
+  await assert.rejects(
+    () =>
+      worker.withTenant("shared_tenant", () =>
+        wClient.chat.completions.create({
+          model: "gpt-5",
+          messages: [{ role: "user", content: "should block via piggyback" }],
+        })
+      ),
+    TenantBudgetExceededError
+  );
+
+  // 402 returns 0 flushed and does not leave unsendable payload stuck in queue
+  await worker.withTenant("other_tenant", () =>
+    wClient.chat.completions.create({
+      model: "gpt-5",
+      messages: [{ role: "user", content: "plan capped" }],
+    })
+  );
+  mode = "402";
+  const origWarn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => warnings.push(args.join(" "));
+  try {
+    assert.equal(await worker.flush(500), 0);
+  } finally {
+    console.warn = origWarn;
+  }
+  assert.equal(worker._client.queuedCount, 0);
+  assert.ok(warnings.some((w) => w.includes("HTTP 402")));
 });

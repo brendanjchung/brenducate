@@ -7,11 +7,12 @@ and flushing via a background daemon thread + explicit flush() / atexit hooks
 """
 
 import atexit
-import queue
+from collections import deque
+import sys
 import threading
 import time
 import weakref
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -46,6 +47,27 @@ class PolicyStore:
             self.local_spend_delta[tenant_id] = (
                 self.local_spend_delta.get(tenant_id, 0.0) + cost_usd
             )
+
+    def apply_ingest_sync(
+        self,
+        data: Dict[str, Any],
+        flushed_spend_by_tenant: Dict[str, float],
+    ) -> None:
+        """Merge authoritative tenant spend & policy piggybacked on 202 ingest responses."""
+        with self._lock:
+            if isinstance(data.get("policy"), dict):
+                self.policy = dict(data["policy"])
+            tenants = data.get("tenants")
+            if isinstance(tenants, dict):
+                for tid, state in tenants.items():
+                    if isinstance(state, dict):
+                        self.tenants[tid] = state
+                    flushed = float(flushed_spend_by_tenant.get(tid, 0.0) or 0.0)
+                    if flushed > 0:
+                        self.local_spend_delta[tid] = max(
+                            0.0, self.local_spend_delta.get(tid, 0.0) - flushed
+                        )
+                self.last_sync_at = time.monotonic()
 
     def check_tenant(
         self,
@@ -167,7 +189,7 @@ class BrenducateClient:
         api_key: str,
         base_url: str,
         enable_background_sync: bool = True,
-        sync_interval_s: float = 60.0,
+        sync_interval_s: float = 20.0,
         register_atexit: bool = True,
         max_queue_size: int = 2000,
     ) -> None:
@@ -182,9 +204,12 @@ class BrenducateClient:
         self._headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
-            "User-Agent": "brenducate-sdk/0.2.2",
+            "User-Agent": "brenducate-sdk/0.2.4",
         }
-        self._queue: "queue.Queue[Dict[str, Any]]" = queue.Queue(maxsize=max_queue_size)
+        self._max_queue_size = max(1, max_queue_size)
+        self._queue: Deque[Dict[str, Any]] = deque(maxlen=self._max_queue_size)
+        self._queue_lock = threading.Lock()
+        self._warned_codes: set = set()
         self._stop_event = threading.Event()
         self._flush_lock = threading.Lock()
         self._worker_thread: Optional[threading.Thread] = None
@@ -211,6 +236,11 @@ class BrenducateClient:
         )
         self._worker_thread.start()
 
+    @property
+    def queued_count(self) -> int:
+        with self._queue_lock:
+            return len(self._queue)
+
     def send_trace(self, payload: Dict[str, Any]) -> None:
         """
         Enqueue trace for background delivery in <0.1ms.
@@ -218,65 +248,99 @@ class BrenducateClient:
         """
         if self.offline:
             return
-        try:
-            self._queue.put_nowait(payload)
-        except queue.Full:
-            try:
-                self._queue.get_nowait()
-                self._queue.put_nowait(payload)
-            except Exception:
-                pass
+        with self._queue_lock:
+            self._queue.append(payload)
 
     def _drain_batch(self, max_items: int = 50) -> List[Dict[str, Any]]:
         batch: List[Dict[str, Any]] = []
-        while len(batch) < max_items:
-            try:
-                batch.append(self._queue.get_nowait())
-            except queue.Empty:
-                break
+        with self._queue_lock:
+            while len(batch) < max_items and self._queue:
+                batch.append(self._queue.popleft())
         return batch
 
-    def _post_batch_sync(self, batch: List[Dict[str, Any]], timeout: float = 3.0) -> None:
+    def _requeue_batch(self, batch: List[Dict[str, Any]]) -> None:
         if not batch:
             return
+        with self._queue_lock:
+            available = max(0, self._max_queue_size - len(self._queue))
+            if available <= 0:
+                return
+            to_restore = batch[:available]
+            self._queue.extendleft(reversed(to_restore))
+
+    def _handle_ingest_response(self, res: httpx.Response, batch: List[Dict[str, Any]]) -> str:
+        if 200 <= res.status_code < 300:
+            flushed_spend: Dict[str, float] = {}
+            for item in batch:
+                tid = str(item.get("tenant_id") or "default")
+                flushed_spend[tid] = flushed_spend.get(tid, 0.0) + float(item.get("cost_usd", 0.0) or 0.0)
+            try:
+                data = res.json()
+                if isinstance(data, dict):
+                    self.policy_store.apply_ingest_sync(data, flushed_spend)
+            except Exception:
+                pass
+            return "accepted"
+
+        if res.status_code in (408, 429) or res.status_code >= 500:
+            self._requeue_batch(batch)
+            return "retry"
+
+        if res.status_code not in self._warned_codes:
+            self._warned_codes.add(res.status_code)
+            try:
+                sys.stderr.write(
+                    f"[Brenducate] Telemetry batch rejected (HTTP {res.status_code}). Check workspace plan limits or API key.\n"
+                )
+            except Exception:
+                pass
+        return "dropped"
+
+    def _post_batch_sync(self, batch: List[Dict[str, Any]], timeout: float = 3.0) -> str:
+        if not batch:
+            return "accepted"
         try:
             client = self._get_client(timeout=timeout)
             if len(batch) == 1:
-                client.post(
+                res = client.post(
                     f"{self.base_url}/v1/telemetry/traces",
                     json=batch[0],
                     headers=self._headers,
                     timeout=timeout,
                 )
             else:
-                client.post(
+                res = client.post(
                     f"{self.base_url}/v1/telemetry/traces/batch",
                     json={"traces": batch},
                     headers=self._headers,
                     timeout=timeout,
                 )
+            return self._handle_ingest_response(res, batch)
         except Exception:
-            pass  # Fail-open: never crash customer process on telemetry error
+            self._requeue_batch(batch)
+            return "retry"  # Fail-open: preserve batch without crashing caller
 
-    async def _post_batch_async(self, batch: List[Dict[str, Any]], timeout: float = 3.0) -> None:
+    async def _post_batch_async(self, batch: List[Dict[str, Any]], timeout: float = 3.0) -> str:
         if not batch:
-            return
+            return "accepted"
         try:
             async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
                 if len(batch) == 1:
-                    await client.post(
+                    res = await client.post(
                         f"{self.base_url}/v1/telemetry/traces",
                         json=batch[0],
                         headers=self._headers,
                     )
                 else:
-                    await client.post(
+                    res = await client.post(
                         f"{self.base_url}/v1/telemetry/traces/batch",
                         json={"traces": batch},
                         headers=self._headers,
                     )
+                return self._handle_ingest_response(res, batch)
         except Exception:
-            pass
+            self._requeue_batch(batch)
+            return "retry"
 
     def sync_policies_now(self, timeout: float = 2.0) -> bool:
         """Fetch latest guardrail limits and per-tenant spend states synchronously."""
@@ -307,7 +371,10 @@ class BrenducateClient:
             batch = self._drain_batch(max_items=50)
             if batch:
                 with self._flush_lock:
-                    self._post_batch_sync(batch, timeout=3.0)
+                    outcome = self._post_batch_sync(batch, timeout=3.0)
+                if outcome == "accepted":
+                    continue
+                self._stop_event.wait(timeout=1.0 if outcome == "retry" else 0.1)
                 continue
 
             # Sleep briefly without spinning CPU
@@ -328,8 +395,11 @@ class BrenducateClient:
                 if not batch:
                     break
                 remaining = max(0.2, deadline - time.monotonic())
-                self._post_batch_sync(batch, timeout=remaining)
-                flushed += len(batch)
+                outcome = self._post_batch_sync(batch, timeout=remaining)
+                if outcome == "accepted":
+                    flushed += len(batch)
+                elif outcome == "retry":
+                    break
         return flushed
 
     async def aflush(self, timeout: float = 2.0) -> int:
@@ -343,8 +413,11 @@ class BrenducateClient:
             if not batch:
                 break
             remaining = max(0.2, deadline - time.monotonic())
-            await self._post_batch_async(batch, timeout=remaining)
-            flushed += len(batch)
+            outcome = await self._post_batch_async(batch, timeout=remaining)
+            if outcome == "accepted":
+                flushed += len(batch)
+            elif outcome == "retry":
+                break
         return flushed
 
     def stop(self) -> None:

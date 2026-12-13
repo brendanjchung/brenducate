@@ -119,6 +119,8 @@ interface VercelDecision {
   fallbackTarget?: VercelLanguageModelLike | null;
   promptStr: string;
   ctx?: TraceContext;
+  runState?: ExecutionState;
+  effectiveBreaker: CircuitBreaker;
 }
 
 function evaluateVercelGuardrails(
@@ -133,6 +135,7 @@ function evaluateVercelGuardrails(
   const requestedModel = model.modelId || "gpt-5";
   const promptStr = extractVercelPrompt(params);
   const ctx = Brenducate.getCurrentContext();
+  const runState = ctx?.state ?? Brenducate.getCurrentTenantRunState();
   const effectiveBreaker = pulse._client.policyStore.resolveBreaker(
     ctx?.breaker ?? breaker
   );
@@ -146,29 +149,29 @@ function evaluateVercelGuardrails(
   if (decision.action === "block") {
     throw new TenantBudgetExceededError({
       reason: decision.reason ?? `Tenant '${tenantId}' exceeded daily cap.`,
-      hops: ctx?.state.hops ?? 0,
-      costUsd: ctx?.state.costUsd ?? 0,
-      tokens: ctx?.state.totalTokens ?? 0,
+      hops: runState?.hops ?? 0,
+      costUsd: runState?.costUsd ?? 0,
+      tokens: runState?.totalTokens ?? 0,
       tenantId,
     });
   }
 
-  if (ctx) {
-    if (ctx.state.hops >= effectiveBreaker.maxHops) {
+  if (runState) {
+    if (runState.hops >= effectiveBreaker.maxHops) {
       throw new CircuitBreakerError({
-        reason: `Maximum hop limit reached (${ctx.state.hops}/${effectiveBreaker.maxHops})`,
-        hops: ctx.state.hops,
-        costUsd: ctx.state.costUsd,
-        tokens: ctx.state.totalTokens,
+        reason: `Maximum hop limit reached (${runState.hops}/${effectiveBreaker.maxHops})`,
+        hops: runState.hops,
+        costUsd: runState.costUsd,
+        tokens: runState.totalTokens,
         tenantId,
       });
     }
-    if (ctx.state.costUsd >= effectiveBreaker.maxCostUsd) {
+    if (runState.costUsd >= effectiveBreaker.maxCostUsd) {
       throw new CircuitBreakerError({
-        reason: `Single-run hard cap reached ($${ctx.state.costUsd.toFixed(4)} / $${effectiveBreaker.maxCostUsd.toFixed(2)})`,
-        hops: ctx.state.hops,
-        costUsd: ctx.state.costUsd,
-        tokens: ctx.state.totalTokens,
+        reason: `Single-run hard cap reached ($${runState.costUsd.toFixed(4)} / $${effectiveBreaker.maxCostUsd.toFixed(2)})`,
+        hops: runState.hops,
+        costUsd: runState.costUsd,
+        tokens: runState.totalTokens,
         tenantId,
       });
     }
@@ -177,11 +180,11 @@ function evaluateVercelGuardrails(
   let targetModelId = requestedModel;
   let shouldStepDown = false;
 
-  if (ctx?.state.degradedModel) {
-    targetModelId = ctx.state.degradedModel;
+  if (runState?.degradedModel) {
+    targetModelId = runState.degradedModel;
     shouldStepDown = targetModelId.toLowerCase() !== requestedModel.toLowerCase();
-  } else if (ctx) {
-    const stepDown = ctx.state.maybeActivateDegradation(requestedModel, effectiveBreaker);
+  } else if (runState) {
+    const stepDown = runState.maybeActivateDegradation(requestedModel, effectiveBreaker);
     if (stepDown) {
       targetModelId = stepDown;
       shouldStepDown = true;
@@ -191,10 +194,10 @@ function evaluateVercelGuardrails(
   if (!shouldStepDown && decision.action === "degrade" && decision.targetModel) {
     targetModelId = decision.targetModel;
     shouldStepDown = targetModelId.toLowerCase() !== requestedModel.toLowerCase();
-    if (ctx && shouldStepDown) {
-      ctx.state.degradedModel = targetModelId;
-      ctx.state.wasDegraded = true;
-      ctx.state.addStep(
+    if (runState && shouldStepDown) {
+      runState.degradedModel = targetModelId;
+      runState.wasDegraded = true;
+      runState.addStep(
         "degrade",
         "Tenant Soft Cap Degradation",
         decision.reason ?? `Stepping down ${requestedModel} -> ${targetModelId}`
@@ -226,6 +229,8 @@ function evaluateVercelGuardrails(
     fallbackTarget,
     promptStr,
     ctx,
+    runState: ctx ? undefined : runState,
+    effectiveBreaker,
   };
 }
 
@@ -242,6 +247,8 @@ function recordVercelResult(params: {
   providerMetadata?: Record<string, unknown>;
   latencyMs: number;
   ctx?: TraceContext;
+  runState?: ExecutionState;
+  effectiveBreaker: CircuitBreaker;
   toolCalls?: ToolCallDescriptor[];
 }): void {
   const usage = extractVercelUsage(
@@ -308,6 +315,48 @@ function recordVercelResult(params: {
       `Vercel AI Response (${params.executedModel})${params.wasDegraded ? " [Degraded]" : ""}`,
       safeContent
     );
+
+    if (params.runState) {
+      try {
+        params.runState.recordHop({
+          breaker: params.effectiveBreaker,
+          inputTokens: usage.inputTokens,
+          cachedInputTokens: usage.cachedInputTokens,
+          cacheCreationTokens: usage.cacheCreationTokens,
+          outputTokens: usage.outputTokens,
+          reasoningTokens: usage.reasoningTokens,
+          costUsd: cost,
+          savedCostUsd: savings,
+          toolCallStr,
+          stepType: params.wasDegraded ? "degrade" : "tool",
+          title: `Vercel AI (${params.executedModel})${params.wasDegraded ? " [Degraded]" : ""}`,
+          content: stepDetail,
+          tenantId: params.tenantId,
+        });
+        params.runState.maybeActivateDegradation(
+          params.requestedModel,
+          params.effectiveBreaker
+        );
+      } catch (err) {
+        if (err instanceof CircuitBreakerError) {
+          state.addStep("guardrail", "Guardrail Halted Run", err.reason);
+          params.pulse._shipTrace({
+            agentId: params.agentId,
+            tenantId: params.tenantId,
+            originalModel: params.requestedModel,
+            executedModel: params.executedModel,
+            wasDegraded: params.wasDegraded,
+            prompt: safePrompt,
+            state,
+            status: "CIRCUIT_KILLED",
+            latencyMs: params.latencyMs,
+            guardrailReason: err.reason,
+            circuitTripped: true,
+          });
+          throw err;
+        }
+      }
+    }
 
     params.pulse._shipTrace({
       agentId: params.agentId,
@@ -427,6 +476,8 @@ export function brenducateMiddleware(options: BrenducateVercelOptions = {}) {
           providerMetadata: result?.providerMetadata,
           latencyMs: Math.max(0, Date.now() - startMs),
           ctx: decision.ctx,
+          runState: decision.runState,
+          effectiveBreaker: decision.effectiveBreaker,
           toolCalls: extractVercelToolCalls(result),
         });
       } catch (err) {
@@ -532,6 +583,8 @@ export function brenducateMiddleware(options: BrenducateVercelOptions = {}) {
               providerMetadata: providerMeta,
               latencyMs: Math.max(0, Date.now() - startMs),
               ctx: decision.ctx,
+              runState: decision.runState,
+              effectiveBreaker: decision.effectiveBreaker,
               toolCalls: streamToolCalls,
             });
           } catch (err) {

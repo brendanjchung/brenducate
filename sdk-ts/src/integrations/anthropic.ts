@@ -116,6 +116,8 @@ interface PreparedAnthropicCall {
   wasDegraded: boolean;
   promptStr: string;
   ctx?: TraceContext;
+  runState?: ExecutionState;
+  effectiveBreaker: CircuitBreaker;
 }
 
 function prepareAnthropicCall(
@@ -134,6 +136,7 @@ function prepareAnthropicCall(
   const requestedModel = String(callParams.model ?? "claude-sonnet-4-5-20250929");
   const promptStr = extractAnthropicPrompt(callParams);
   const ctx = Brenducate.getCurrentContext();
+  const runState = ctx?.state ?? Brenducate.getCurrentTenantRunState();
   const effectiveBreaker = pulse._client.policyStore.resolveBreaker(
     ctx?.breaker ?? breaker
   );
@@ -147,29 +150,29 @@ function prepareAnthropicCall(
   if (decision.action === "block") {
     throw new TenantBudgetExceededError({
       reason: decision.reason ?? `Tenant '${tenantId}' exceeded daily cap.`,
-      hops: ctx?.state.hops ?? 0,
-      costUsd: ctx?.state.costUsd ?? 0,
-      tokens: ctx?.state.totalTokens ?? 0,
+      hops: runState?.hops ?? 0,
+      costUsd: runState?.costUsd ?? 0,
+      tokens: runState?.totalTokens ?? 0,
       tenantId,
     });
   }
 
-  if (ctx) {
-    if (ctx.state.hops >= effectiveBreaker.maxHops) {
+  if (runState) {
+    if (runState.hops >= effectiveBreaker.maxHops) {
       throw new CircuitBreakerError({
-        reason: `Maximum hop limit reached (${ctx.state.hops}/${effectiveBreaker.maxHops})`,
-        hops: ctx.state.hops,
-        costUsd: ctx.state.costUsd,
-        tokens: ctx.state.totalTokens,
+        reason: `Maximum hop limit reached (${runState.hops}/${effectiveBreaker.maxHops})`,
+        hops: runState.hops,
+        costUsd: runState.costUsd,
+        tokens: runState.totalTokens,
         tenantId,
       });
     }
-    if (ctx.state.costUsd >= effectiveBreaker.maxCostUsd) {
+    if (runState.costUsd >= effectiveBreaker.maxCostUsd) {
       throw new CircuitBreakerError({
-        reason: `Single-run hard cap reached ($${ctx.state.costUsd.toFixed(4)} / $${effectiveBreaker.maxCostUsd.toFixed(2)})`,
-        hops: ctx.state.hops,
-        costUsd: ctx.state.costUsd,
-        tokens: ctx.state.totalTokens,
+        reason: `Single-run hard cap reached ($${runState.costUsd.toFixed(4)} / $${effectiveBreaker.maxCostUsd.toFixed(2)})`,
+        hops: runState.hops,
+        costUsd: runState.costUsd,
+        tokens: runState.totalTokens,
         tenantId,
       });
     }
@@ -178,11 +181,11 @@ function prepareAnthropicCall(
   let executedModel = requestedModel;
   let wasDegraded = false;
 
-  if (ctx?.state.degradedModel) {
-    executedModel = ctx.state.degradedModel;
+  if (runState?.degradedModel) {
+    executedModel = runState.degradedModel;
     wasDegraded = executedModel.toLowerCase() !== requestedModel.toLowerCase();
-  } else if (ctx) {
-    const stepDown = ctx.state.maybeActivateDegradation(requestedModel, effectiveBreaker);
+  } else if (runState) {
+    const stepDown = runState.maybeActivateDegradation(requestedModel, effectiveBreaker);
     if (stepDown) {
       executedModel = stepDown;
       wasDegraded = true;
@@ -192,10 +195,10 @@ function prepareAnthropicCall(
   if (!wasDegraded && decision.action === "degrade" && decision.targetModel) {
     executedModel = decision.targetModel;
     wasDegraded = executedModel.toLowerCase() !== requestedModel.toLowerCase();
-    if (ctx && wasDegraded) {
-      ctx.state.degradedModel = executedModel;
-      ctx.state.wasDegraded = true;
-      ctx.state.addStep(
+    if (runState && wasDegraded) {
+      runState.degradedModel = executedModel;
+      runState.wasDegraded = true;
+      runState.addStep(
         "degrade",
         "Tenant Soft Cap Degradation",
         decision.reason ?? `Stepping down ${requestedModel} -> ${executedModel}`
@@ -216,6 +219,8 @@ function prepareAnthropicCall(
     wasDegraded,
     promptStr,
     ctx,
+    runState: ctx ? undefined : runState,
+    effectiveBreaker,
   };
 }
 
@@ -231,6 +236,8 @@ function recordAnthropicResult(params: {
   usageObj: unknown;
   latencyMs: number;
   ctx?: TraceContext;
+  runState?: ExecutionState;
+  effectiveBreaker: CircuitBreaker;
   toolCalls?: ToolCallDescriptor[];
 }): void {
   const usage = extractAnthropicUsage(params.usageObj);
@@ -292,6 +299,48 @@ function recordAnthropicResult(params: {
       `Anthropic Response (${params.executedModel})${params.wasDegraded ? " [Degraded]" : ""}`,
       safeContent
     );
+
+    if (params.runState) {
+      try {
+        params.runState.recordHop({
+          breaker: params.effectiveBreaker,
+          inputTokens: usage.inputTokens,
+          cachedInputTokens: usage.cachedInputTokens,
+          cacheCreationTokens: usage.cacheCreationTokens,
+          outputTokens: usage.outputTokens,
+          reasoningTokens: 0,
+          costUsd: cost,
+          savedCostUsd: savings,
+          toolCallStr,
+          stepType: params.wasDegraded ? "degrade" : "tool",
+          title: `Anthropic (${params.executedModel})${params.wasDegraded ? " [Degraded]" : ""}`,
+          content: stepDetail,
+          tenantId: params.tenantId,
+        });
+        params.runState.maybeActivateDegradation(
+          params.requestedModel,
+          params.effectiveBreaker
+        );
+      } catch (err) {
+        if (err instanceof CircuitBreakerError) {
+          state.addStep("guardrail", "Guardrail Halted Run", err.reason);
+          params.pulse._shipTrace({
+            agentId: params.agentId,
+            tenantId: params.tenantId,
+            originalModel: params.requestedModel,
+            executedModel: params.executedModel,
+            wasDegraded: params.wasDegraded,
+            prompt: safePrompt,
+            state,
+            status: "CIRCUIT_KILLED",
+            latencyMs: params.latencyMs,
+            guardrailReason: err.reason,
+            circuitTripped: true,
+          });
+          throw err;
+        }
+      }
+    }
 
     params.pulse._shipTrace({
       agentId: params.agentId,
@@ -525,6 +574,8 @@ export function wrapAnthropic<T extends Record<string, any>>(
             usageObj,
             latencyMs: Math.max(0, Date.now() - startMs),
             ctx: prepared.ctx,
+            runState: prepared.runState,
+            effectiveBreaker: prepared.effectiveBreaker,
             toolCalls,
           });
         });
@@ -543,6 +594,8 @@ export function wrapAnthropic<T extends Record<string, any>>(
           usageObj: (response as Record<string, unknown>)?.usage,
           latencyMs: Math.max(0, Date.now() - startMs),
           ctx: prepared.ctx,
+          runState: prepared.runState,
+          effectiveBreaker: prepared.effectiveBreaker,
           toolCalls: extractAnthropicToolCalls(response),
         });
       } catch (err) {
@@ -605,6 +658,8 @@ export function wrapAnthropic<T extends Record<string, any>>(
             usageObj: (finalMsg as Record<string, unknown>)?.usage,
             latencyMs: Math.max(0, Date.now() - startMs),
             ctx: prepared.ctx,
+            runState: prepared.runState,
+            effectiveBreaker: prepared.effectiveBreaker,
             toolCalls: extractAnthropicToolCalls(finalMsg),
           });
         } catch (err) {

@@ -65,12 +65,13 @@ def _prepare_anthropic_call(
     breaker: CircuitBreaker,
     default_tenant: Optional[str],
     kwargs: Dict[str, Any],
-) -> Tuple[Dict[str, Any], str, str, str, bool, str, Any]:
+) -> Tuple[Dict[str, Any], str, str, str, bool, str, Any, Optional[ExecutionState], CircuitBreaker]:
     call_kwargs = dict(kwargs)
     tenant_id = _extract_tenant_header(call_kwargs, default_tenant)
     requested_model = call_kwargs.get("model", "claude-sonnet-4-20250514")
     prompt_str = _extract_anthropic_prompt(call_kwargs)
     ctx = Brenducate.get_current_context()
+    run_state = ctx.state if ctx else Brenducate.get_current_tenant_state()
     effective_breaker = pulse._client.policy_store.resolve_breaker(ctx.breaker if ctx else breaker)
     if ctx:
         ctx.breaker = effective_breaker
@@ -83,38 +84,38 @@ def _prepare_anthropic_call(
     if action == "block":
         raise TenantBudgetExceeded(
             reason=reason or f"Tenant '{tenant_id}' exceeded daily cap.",
-            hops=ctx.state.hops if ctx else 0,
-            cost_usd=ctx.state.cost_usd if ctx else 0.0,
-            tokens=ctx.state.total_tokens if ctx else 0,
+            hops=run_state.hops if run_state else 0,
+            cost_usd=run_state.cost_usd if run_state else 0.0,
+            tokens=run_state.total_tokens if run_state else 0,
             tenant_id=tenant_id,
         )
 
-    if ctx:
-        if ctx.state.hops >= effective_breaker.max_hops:
+    if run_state:
+        if run_state.hops >= effective_breaker.max_hops:
             raise CircuitBreakerException(
-                reason=f"Maximum hop limit reached ({ctx.state.hops}/{effective_breaker.max_hops})",
-                hops=ctx.state.hops,
-                cost_usd=ctx.state.cost_usd,
-                tokens=ctx.state.total_tokens,
+                reason=f"Maximum hop limit reached ({run_state.hops}/{effective_breaker.max_hops})",
+                hops=run_state.hops,
+                cost_usd=run_state.cost_usd,
+                tokens=run_state.total_tokens,
                 tenant_id=tenant_id,
             )
-        if ctx.state.cost_usd >= effective_breaker.max_cost_usd:
+        if run_state.cost_usd >= effective_breaker.max_cost_usd:
             raise CircuitBreakerException(
-                reason=f"Single-run hard cap reached (${ctx.state.cost_usd:.4f} / ${effective_breaker.max_cost_usd:.2f})",
-                hops=ctx.state.hops,
-                cost_usd=ctx.state.cost_usd,
-                tokens=ctx.state.total_tokens,
+                reason=f"Single-run hard cap reached (${run_state.cost_usd:.4f} / ${effective_breaker.max_cost_usd:.2f})",
+                hops=run_state.hops,
+                cost_usd=run_state.cost_usd,
+                tokens=run_state.total_tokens,
                 tenant_id=tenant_id,
             )
 
     executed_model = requested_model
     was_degraded = False
 
-    if ctx and ctx.state.degraded_model:
-        executed_model = ctx.state.degraded_model
+    if run_state and run_state.degraded_model:
+        executed_model = run_state.degraded_model
         was_degraded = executed_model.lower() != requested_model.lower()
-    elif ctx:
-        step_down = ctx.state.maybe_activate_degradation(requested_model, effective_breaker)
+    elif run_state:
+        step_down = run_state.maybe_activate_degradation(requested_model, effective_breaker)
         if step_down:
             executed_model = step_down
             was_degraded = True
@@ -122,10 +123,10 @@ def _prepare_anthropic_call(
     if not was_degraded and action == "degrade" and policy_model:
         executed_model = policy_model
         was_degraded = executed_model.lower() != requested_model.lower()
-        if ctx and was_degraded:
-            ctx.state.degraded_model = executed_model
-            ctx.state.was_degraded = True
-            ctx.state.add_step(
+        if run_state and was_degraded:
+            run_state.degraded_model = executed_model
+            run_state.was_degraded = True
+            run_state.add_step(
                 step_type="degrade",
                 title="Tenant Soft Cap Degradation",
                 content=reason or f"Stepping down {requested_model} -> {executed_model}",
@@ -134,7 +135,17 @@ def _prepare_anthropic_call(
     if was_degraded:
         call_kwargs["model"] = executed_model
 
-    return call_kwargs, tenant_id, requested_model, executed_model, was_degraded, prompt_str, ctx
+    return (
+        call_kwargs,
+        tenant_id,
+        requested_model,
+        executed_model,
+        was_degraded,
+        prompt_str,
+        ctx,
+        None if ctx else run_state,
+        effective_breaker,
+    )
 
 
 def _extract_anthropic_preview(response: Any) -> str:
@@ -177,6 +188,8 @@ def _record_anthropic_result(
     latency_ms: int,
     ctx: Any,
     tool_calls: Optional[List[Tuple[str, Any]]] = None,
+    run_state: Optional[ExecutionState] = None,
+    effective_breaker: Optional[CircuitBreaker] = None,
 ) -> None:
     usage = extract_anthropic_usage(usage_obj)
     cost = calculate_cost(executed_model, usage)
@@ -235,7 +248,40 @@ def _record_anthropic_result(
             title=f"Anthropic Response ({executed_model})" + (" [Degraded]" if was_degraded else ""),
             content=safe_content,
         )
-        status = "DEGRADED" if was_degraded else "COMPLETED"
+
+        tripped_reason: Optional[str] = None
+        if run_state is not None and effective_breaker is not None:
+            try:
+                run_state.record_hop(
+                    breaker=effective_breaker,
+                    input_tokens=usage.input_tokens,
+                    cached_input_tokens=usage.cached_input_tokens,
+                    cache_creation_tokens=usage.cache_creation_tokens,
+                    output_tokens=usage.output_tokens,
+                    reasoning_tokens=usage.reasoning_tokens,
+                    cost_usd=cost,
+                    saved_cost_usd=savings,
+                    tool_call_str=tool_call_str,
+                    step_type="degrade" if was_degraded else "tool",
+                    title=f"Anthropic ({executed_model})" + (" [Degraded]" if was_degraded else ""),
+                    content=step_detail,
+                    tenant_id=tenant_id,
+                )
+                run_state.maybe_activate_degradation(requested_model, effective_breaker)
+            except CircuitBreakerException as exc:
+                tripped_reason = exc.reason
+                state.add_step(
+                    step_type="guardrail",
+                    title="Guardrail Halted Run",
+                    content=exc.reason,
+                )
+                exc_to_raise = exc
+
+        status = (
+            "CIRCUIT_KILLED"
+            if tripped_reason is not None
+            else ("DEGRADED" if was_degraded else "COMPLETED")
+        )
         payload = {
             "tenant_id": tenant_id,
             "agent_id": agent_id,
@@ -253,8 +299,8 @@ def _record_anthropic_result(
             "estimated_savings_usd": round(savings, 6),
             "latency_ms": latency_ms,
             "hops": 1,
-            "circuit_tripped": False,
-            "guardrail_reason": None,
+            "circuit_tripped": tripped_reason is not None,
+            "guardrail_reason": tripped_reason,
             "steps": state.steps,
             "environment": pulse.environment,
         }
@@ -264,6 +310,8 @@ def _record_anthropic_result(
                 f"model={executed_model} | cost=${cost:.4f} | saved=${savings:.4f}"
             )
         pulse._client.send_trace(payload)
+        if tripped_reason is not None:
+            raise exc_to_raise
 
 
 def _accumulate_anthropic_event(
@@ -431,6 +479,8 @@ class _SyncAnthropicStream:
                 latency_ms=latency_ms,
                 ctx=self._meta["ctx"],
                 tool_calls=tool_calls,
+                run_state=self._meta.get("run_state"),
+                effective_breaker=self._meta.get("effective_breaker"),
             )
         except CircuitBreakerException:
             raise
@@ -534,6 +584,8 @@ class _AsyncAnthropicStream:
                 latency_ms=latency_ms,
                 ctx=self._meta["ctx"],
                 tool_calls=tool_calls,
+                run_state=self._meta.get("run_state"),
+                effective_breaker=self._meta.get("effective_breaker"),
             )
         except CircuitBreakerException:
             raise
@@ -595,7 +647,7 @@ def wrap_anthropic(
                     except Exception:
                         return await orig_create(*args, **kwargs)
 
-                    call_kwargs, tid, req_model, exec_model, degraded, prompt_str, ctx = prep
+                    call_kwargs, tid, req_model, exec_model, degraded, prompt_str, ctx, run_state, eff_breaker = prep
                     response = await orig_create(*args, **call_kwargs)
 
                     if call_kwargs.get("stream"):
@@ -610,6 +662,8 @@ def wrap_anthropic(
                                 "was_degraded": degraded,
                                 "prompt_str": prompt_str,
                                 "ctx": ctx,
+                                "run_state": run_state,
+                                "effective_breaker": eff_breaker,
                                 "start_time": start_time,
                             },
                             is_manager=False,
@@ -630,6 +684,8 @@ def wrap_anthropic(
                             latency_ms,
                             ctx,
                             tool_calls=_extract_anthropic_tool_calls(response),
+                            run_state=run_state,
+                            effective_breaker=eff_breaker,
                         )
                     except CircuitBreakerException:
                         raise
@@ -649,7 +705,7 @@ def wrap_anthropic(
                     except Exception:
                         return orig_create(*args, **kwargs)
 
-                    call_kwargs, tid, req_model, exec_model, degraded, prompt_str, ctx = prep
+                    call_kwargs, tid, req_model, exec_model, degraded, prompt_str, ctx, run_state, eff_breaker = prep
                     response = orig_create(*args, **call_kwargs)
 
                     if call_kwargs.get("stream"):
@@ -664,6 +720,8 @@ def wrap_anthropic(
                                 "was_degraded": degraded,
                                 "prompt_str": prompt_str,
                                 "ctx": ctx,
+                                "run_state": run_state,
+                                "effective_breaker": eff_breaker,
                                 "start_time": start_time,
                             },
                             is_manager=False,
@@ -684,6 +742,8 @@ def wrap_anthropic(
                             latency_ms,
                             ctx,
                             tool_calls=_extract_anthropic_tool_calls(response),
+                            run_state=run_state,
+                            effective_breaker=eff_breaker,
                         )
                     except CircuitBreakerException:
                         raise
@@ -705,7 +765,7 @@ def wrap_anthropic(
                 except Exception:
                     return orig_stream(*args, **kwargs)
 
-                call_kwargs, tid, req_model, exec_model, degraded, prompt_str, ctx = prep
+                call_kwargs, tid, req_model, exec_model, degraded, prompt_str, ctx, run_state, eff_breaker = prep
                 mgr = orig_stream(*args, **call_kwargs)
                 meta = {
                     "pulse": pulse,
@@ -716,6 +776,8 @@ def wrap_anthropic(
                     "was_degraded": degraded,
                     "prompt_str": prompt_str,
                     "ctx": ctx,
+                    "run_state": run_state,
+                    "effective_breaker": eff_breaker,
                     "start_time": start_time,
                 }
                 if is_async or (hasattr(mgr, "__aenter__") and not hasattr(mgr, "__enter__")):

@@ -84,6 +84,28 @@ export class PolicyStore {
     this.localSpendDelta[tenantId] = (this.localSpendDelta[tenantId] ?? 0) + costUsd;
   }
 
+  applyIngestSync(
+    data: PolicySyncPayload,
+    flushedSpendByTenant: Record<string, number>
+  ): void {
+    if (data.policy && typeof data.policy === "object") {
+      this.policy = { ...data.policy };
+    }
+    if (data.tenants && typeof data.tenants === "object") {
+      for (const [tid, state] of Object.entries(data.tenants)) {
+        this.tenants[tid] = state;
+        const flushed = flushedSpendByTenant[tid] ?? 0;
+        if (flushed > 0) {
+          this.localSpendDelta[tid] = Math.max(
+            0,
+            (this.localSpendDelta[tid] ?? 0) - flushed
+          );
+        }
+      }
+      this.lastSyncAt = Date.now();
+    }
+  }
+
   checkTenant(
     tenantId: string,
     requestedModel: string,
@@ -191,6 +213,7 @@ export class BrenducateClient {
   private readonly fetchImpl: FetchLike;
   private readonly maxQueueSize: number;
   private readonly queue: IngestTracePayload[] = [];
+  private readonly warnedRejectionCodes = new Set<number>();
   private syncTimer: ReturnType<typeof setInterval> | null = null;
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private inFlightFlush: Promise<number> | null = null;
@@ -209,11 +232,11 @@ export class BrenducateClient {
     this.headers = {
       Authorization: `Bearer ${this.apiKey}`,
       "Content-Type": "application/json",
-      "User-Agent": "brenducate-ts/0.2.2",
+      "User-Agent": "brenducate-ts/0.2.4",
     };
 
     if (!this.offline && options.enableBackgroundSync !== false) {
-      const syncMs = Math.max(5_000, options.syncIntervalMs ?? 60_000);
+      const syncMs = Math.max(5_000, options.syncIntervalMs ?? 20_000);
       const flushMs = Math.max(500, options.flushIntervalMs ?? 2_000);
 
       // Fire an immediate non-blocking initial sync
@@ -279,8 +302,19 @@ export class BrenducateClient {
     return this.queue.splice(0, maxItems);
   }
 
-  private async postBatch(batch: IngestTracePayload[], timeoutMs = 3_000): Promise<void> {
+  private requeueFront(batch: IngestTracePayload[]): void {
     if (batch.length === 0) return;
+    this.queue.unshift(...batch);
+    if (this.queue.length > this.maxQueueSize) {
+      this.queue.length = this.maxQueueSize;
+    }
+  }
+
+  private async postBatch(
+    batch: IngestTracePayload[],
+    timeoutMs = 3_000
+  ): Promise<"accepted" | "retry" | "dropped"> {
+    if (batch.length === 0) return "accepted";
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
@@ -289,14 +323,48 @@ export class BrenducateClient {
           ? `${this.baseUrl}/v1/telemetry/traces`
           : `${this.baseUrl}/v1/telemetry/traces/batch`;
       const body = batch.length === 1 ? batch[0] : { traces: batch };
-      await this.fetchImpl(url, {
+      const res = await this.fetchImpl(url, {
         method: "POST",
         headers: this.headers,
         body: JSON.stringify(body),
         signal: controller?.signal,
       });
+
+      if (res.ok) {
+        const flushedSpendByTenant: Record<string, number> = {};
+        for (const item of batch) {
+          const tid = item.tenant_id || "default";
+          flushedSpendByTenant[tid] =
+            (flushedSpendByTenant[tid] ?? 0) + Number(item.cost_usd ?? 0);
+        }
+        try {
+          const data = (await res.json()) as PolicySyncPayload | null;
+          if (data && typeof data === "object") {
+            this.policyStore.applyIngestSync(data, flushedSpendByTenant);
+          }
+        } catch {
+          // Empty or non-JSON 2xx body is still accepted
+        }
+        return "accepted";
+      }
+
+      if (res.status === 408 || res.status === 429 || res.status >= 500) {
+        this.requeueFront(batch);
+        return "retry";
+      }
+
+      // Permanent 4xx rejection (e.g. 401/402/403): drop batch & warn once per status code
+      if (!this.warnedRejectionCodes.has(res.status)) {
+        this.warnedRejectionCodes.add(res.status);
+        console.warn(
+          `[Brenducate] Telemetry batch rejected (HTTP ${res.status}). Check workspace plan limits or API key.`
+        );
+      }
+      return "dropped";
     } catch {
-      // Fail-open: never crash customer process on telemetry error
+      // Transient network / timeout error: preserve batch for retry while failing open
+      this.requeueFront(batch);
+      return "retry";
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -318,8 +386,12 @@ export class BrenducateClient {
         const batch = this.drainBatch(50);
         if (batch.length === 0) break;
         const remaining = Math.max(200, deadline - Date.now());
-        await this.postBatch(batch, remaining);
-        flushed += batch.length;
+        const outcome = await this.postBatch(batch, remaining);
+        if (outcome === "accepted") {
+          flushed += batch.length;
+        } else if (outcome === "retry") {
+          break;
+        }
       }
       return flushed;
     })();

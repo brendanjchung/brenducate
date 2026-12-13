@@ -29,6 +29,7 @@ export interface TraceContext {
 
 const traceContextStore = createContextStore<TraceContext>();
 const tenantIdStore = createContextStore<string>();
+const tenantRunStateStore = createContextStore<ExecutionState>();
 
 function readEnv(key: string): string | undefined {
   try {
@@ -131,6 +132,10 @@ export class Brenducate {
     return traceContextStore.getStore()?.tenantId;
   }
 
+  static getCurrentTenantRunState(): ExecutionState | undefined {
+    return tenantRunStateStore.getStore();
+  }
+
   redactText(
     text?: string | null,
     placeholder = "[redacted: metadata-only mode]"
@@ -142,10 +147,14 @@ export class Brenducate {
   }
 
   /**
-   * Bind an end-customer `tenantId` for all nested LLM calls inside `fn`.
+   * Bind an end-customer `tenantId` (plus an isolated run-level `ExecutionState` when
+   * outside `trace(...)`) for all nested LLM calls inside `fn`.
    */
   withTenant<T>(tenantId: string, fn: () => T): T {
-    return tenantIdStore.run(tenantId, fn);
+    const runState = new ExecutionState();
+    return tenantIdStore.run(tenantId, () =>
+      tenantRunStateStore.run(runState, fn)
+    );
   }
 
   /**
@@ -266,6 +275,7 @@ export class Brenducate {
     const tenantId =
       options.tenantId ?? Brenducate.getCurrentTenantId() ?? "default";
     const ctx = Brenducate.getCurrentContext();
+    const runState = ctx?.state ?? Brenducate.getCurrentTenantRunState();
     const effectiveBreaker = this._client.policyStore.resolveBreaker(
       ctx?.breaker ?? options.circuitBreaker
     );
@@ -279,25 +289,25 @@ export class Brenducate {
     if (decision.action === "block") {
       throw new TenantBudgetExceededError({
         reason: decision.reason ?? `Tenant '${tenantId}' exceeded daily cap.`,
-        hops: ctx?.state.hops ?? 0,
-        costUsd: ctx?.state.costUsd ?? 0,
-        tokens: ctx?.state.totalTokens ?? 0,
+        hops: runState?.hops ?? 0,
+        costUsd: runState?.costUsd ?? 0,
+        tokens: runState?.totalTokens ?? 0,
         tenantId,
       });
     }
 
-    if (ctx?.state.degradedModel) {
+    if (runState?.degradedModel) {
       return {
         action: "degrade",
-        model: ctx.state.degradedModel,
+        model: runState.degradedModel,
         wasDegraded:
-          ctx.state.degradedModel.toLowerCase() !== requestedModel.toLowerCase(),
+          runState.degradedModel.toLowerCase() !== requestedModel.toLowerCase(),
         reason: "Run-level sticky Smart Degradation active.",
       };
     }
 
-    if (ctx) {
-      const stepDown = ctx.state.maybeActivateDegradation(
+    if (runState) {
+      const stepDown = runState.maybeActivateDegradation(
         requestedModel,
         effectiveBreaker
       );
