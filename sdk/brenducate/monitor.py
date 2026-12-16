@@ -10,16 +10,23 @@ Supports:
 
 import contextvars
 import functools
+import hashlib
 import inspect
 import os
+import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, Optional
 
-from .circuit_breaker import CircuitBreaker, CircuitBreakerException, ExecutionState
+from .circuit_breaker import (
+    CircuitBreaker,
+    CircuitBreakerException,
+    ExecutionState,
+    TenantBudgetExceeded,
+)
 from .client import BrenducateClient
 from .guardrail import CallGuardrail, GuardrailHost
-from .pricing import calculate_token_cost
+from .pricing import extract_anthropic_usage, extract_openai_usage
 
 
 @dataclass
@@ -49,11 +56,35 @@ _current_run_scope: contextvars.ContextVar[Optional[RunScope]] = (
 )
 
 
+_HASHED_TOOL_PART_RE = re.compile(r"^[^(#;\s]+#[0-9a-f]{16}$")
+
+
 def _classify_breaker_status(exc: CircuitBreakerException) -> str:
     lower = str(exc.reason).lower()
-    if "daily" in lower or "blocked" in lower:
+    if isinstance(exc, TenantBudgetExceeded) or "daily" in lower or "blocked" in lower:
         return "BUDGET_BLOCKED"
     return "CIRCUIT_KILLED"
+
+
+def _sanitize_step_tool_call(
+    tool_call: Optional[str], capture_prompts: bool
+) -> Optional[str]:
+    if tool_call is None or capture_prompts:
+        return tool_call
+    cleaned = tool_call.strip()
+    if not cleaned:
+        return None
+    parts = [p.strip() for p in cleaned.split(";")]
+    if all(_HASHED_TOOL_PART_RE.match(p) for p in parts):
+        return "; ".join(parts)
+    raw_prefix = cleaned.split("(", 1)[0].split("#", 1)[0].strip()
+    safe_prefix = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_prefix).strip("_") or "tool"
+    digest = hashlib.sha256(cleaned.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return f"{safe_prefix}#{digest}"
+
+
+def _has_usage_field(usage: Any, name: str) -> Any:
+    return usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
 
 
 class _TenantScope:
@@ -81,7 +112,7 @@ class _TenantScope:
 
 
 class _TraceContextManager:
-    """Dual sync/async context manager wrapping an agent workflow run."""
+    """Unified dual sync/async run-lifecycle context manager for trace() and @monitor()."""
 
     def __init__(
         self,
@@ -90,12 +121,14 @@ class _TraceContextManager:
         model: str,
         tenant_id: str,
         breaker: CircuitBreaker,
+        prompt: str = "Context manager trace",
     ) -> None:
         self.pulse = pulse
         self.agent_id = agent_id
         self.model = model
         self.tenant_id = tenant_id
         self.breaker = breaker
+        self.prompt = prompt
         self.state = ExecutionState(original_model=model, executed_model=model)
         self.start_ms = 0.0
         self._token: Optional[contextvars.Token] = None
@@ -122,6 +155,50 @@ class _TraceContextManager:
     def record_step(self, *args, **kwargs) -> None:
         self.pulse.record_step(*args, **kwargs)
 
+    def finalize_monitored_result(self, result: Any) -> None:
+        """Auto-detect raw LLM usage on @monitor return and enforce pricing/breakers."""
+        if self.state.total_tokens == 0 and result is not None:
+            usage = (
+                result.get("usage")
+                if isinstance(result, dict)
+                else getattr(result, "usage", None)
+            )
+            if usage is not None:
+                has_anthropic_cache = (
+                    _has_usage_field(usage, "cache_read_input_tokens") is not None
+                    or _has_usage_field(usage, "cache_creation_input_tokens") is not None
+                )
+                is_anthropic = (
+                    _has_usage_field(usage, "prompt_tokens") is None
+                    and _has_usage_field(usage, "input_tokens_details") is None
+                    and _has_usage_field(usage, "output_tokens_details") is None
+                    and (has_anthropic_cache or _has_usage_field(usage, "input_tokens") is not None)
+                )
+                parsed = (
+                    extract_anthropic_usage(usage)
+                    if is_anthropic
+                    else extract_openai_usage(usage)
+                )
+                if parsed.total_tokens > 0:
+                    self.pulse.record_step(
+                        step_type="final",
+                        title="Response Completed",
+                        content=f"Result: {str(result)[:300]}",
+                        input_tokens=parsed.input_tokens,
+                        output_tokens=parsed.output_tokens,
+                        cached_input_tokens=parsed.cached_input_tokens,
+                        cache_creation_tokens=parsed.cache_creation_tokens,
+                        reasoning_tokens=parsed.reasoning_tokens,
+                    )
+                    return
+
+        if result is not None:
+            self.state.add_step(
+                step_type="final",
+                title="Response Completed",
+                content=f"Result: {str(result)[:300]}",
+            )
+
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         if self._token is not None:
             _current_run_scope.reset(self._token)
@@ -131,10 +208,34 @@ class _TraceContextManager:
         circuit_tripped = False
         guardrail_reason = None
 
-        if exc_type and issubclass(exc_type, CircuitBreakerException):
-            status = _classify_breaker_status(exc_val)
-            circuit_tripped = True
-            guardrail_reason = exc_val.reason
+        if exc_val is not None or exc_type is not None:
+            if isinstance(exc_val, CircuitBreakerException) or (
+                exc_type is not None and issubclass(exc_type, CircuitBreakerException)
+            ):
+                reason = getattr(exc_val, "reason", str(exc_val))
+                status = (
+                    _classify_breaker_status(exc_val)
+                    if isinstance(exc_val, CircuitBreakerException)
+                    else "CIRCUIT_KILLED"
+                )
+                circuit_tripped = True
+                guardrail_reason = reason
+                if not self.state.steps or self.state.steps[-1].get("step_type") != "guardrail":
+                    self.state.add_step(
+                        step_type="guardrail",
+                        title="Guardrail Triggered",
+                        content=f"Execution halted: {reason}",
+                    )
+            else:
+                status = "ERROR"
+                guardrail_reason = (
+                    str(exc_val) if exc_val is not None else exc_type.__name__
+                )[:300]
+                self.state.add_step(
+                    step_type="guardrail",
+                    title="Execution Error",
+                    content=guardrail_reason,
+                )
 
         self.pulse._ship_trace(
             agent_id=self.agent_id,
@@ -142,7 +243,7 @@ class _TraceContextManager:
             original_model=self.state.original_model or self.model,
             executed_model=self.state.executed_model or self.state.degraded_model or self.model,
             was_degraded=self.state.was_degraded,
-            prompt="Context manager trace",
+            prompt=self.prompt,
             state=self.state,
             status=status,
             latency_ms=latency_ms,
@@ -261,6 +362,7 @@ class Brenducate:
         model: str = "claude-sonnet-4",
         tenant_id: Optional[str] = None,
         circuit_breaker: Optional[CircuitBreaker] = None,
+        prompt: Optional[str] = None,
     ) -> _TraceContextManager:
         """Sync & async context manager wrapping a multi-step agent execution."""
         effective_tenant = tenant_id or self.get_current_tenant_id() or "default"
@@ -271,6 +373,7 @@ class Brenducate:
             model=model,
             tenant_id=effective_tenant,
             breaker=resolved_breaker,
+            prompt=prompt if prompt is not None else "Context manager trace",
         )
 
     def sync_policies_now(self, timeout: float = 2.0) -> bool:
@@ -322,7 +425,7 @@ class Brenducate:
                 step_type=step_type,
                 title=title,
                 content=content,
-                model_for_cost=ctx.state.degraded_model or ctx.model,
+                model_for_cost=ctx.state.executed_model or ctx.state.degraded_model or ctx.model,
                 tenant_id=ctx.tenant_id,
             )
         finally:
@@ -337,199 +440,49 @@ class Brenducate:
         tenant_id: Optional[str] = None,
         circuit_breaker: Optional[CircuitBreaker] = None,
     ) -> Callable:
-        """Decorator wrapping sync or async agent workflows with margin & loop guardrails."""
+        """Decorator wrapping sync or async agent workflows via the unified trace() lifecycle."""
         breaker = circuit_breaker or CircuitBreaker()
+
+        def _open_run(args: tuple, kwargs: dict) -> _TraceContextManager:
+            effective_tenant = (
+                kwargs.get("tenant_id") or tenant_id or self.get_current_tenant_id() or "default"
+            )
+            prompt = self._extract_prompt(args, kwargs)
+            run = self.trace(
+                agent_id=agent_id,
+                model=model,
+                tenant_id=effective_tenant,
+                circuit_breaker=breaker,
+                prompt=prompt,
+            )
+            run.state.add_step(
+                step_type="thought",
+                title="Workflow Initiated",
+                content=f"Agent '{agent_id}' (tenant='{effective_tenant}') started.",
+            )
+            return run
 
         def decorator(fn: Callable) -> Callable:
             if inspect.iscoroutinefunction(fn):
                 @functools.wraps(fn)
                 async def async_wrapper(*args, **kwargs):
-                    return await self._run_async(
-                        fn, args, kwargs, agent_id, model, tenant_id, breaker
-                    )
+                    async with _open_run(args, kwargs) as run:
+                        result = await fn(*args, **kwargs)
+                        run.finalize_monitored_result(result)
+                        return result
 
                 return async_wrapper
 
             @functools.wraps(fn)
             def sync_wrapper(*args, **kwargs):
-                return self._run_sync(
-                    fn, args, kwargs, agent_id, model, tenant_id, breaker
-                )
+                with _open_run(args, kwargs) as run:
+                    result = fn(*args, **kwargs)
+                    run.finalize_monitored_result(result)
+                    return result
 
             return sync_wrapper
 
         return decorator
-
-    def _enter_monitored_run(
-        self,
-        args: tuple,
-        kwargs: dict,
-        agent_id: str,
-        model: str,
-        tenant_id: Optional[str],
-        breaker: CircuitBreaker,
-    ) -> Tuple[str, ExecutionState, str, float, contextvars.Token]:
-        effective_tenant = (
-            kwargs.get("tenant_id") or tenant_id or self.get_current_tenant_id() or "default"
-        )
-        resolved_breaker = self._client.policy_store.resolve_breaker(breaker)
-        state = ExecutionState(original_model=model, executed_model=model)
-        ctx = TraceContext(
-            agent_id=agent_id,
-            tenant_id=effective_tenant,
-            model=model,
-            breaker=resolved_breaker,
-            state=state,
-            pulse=self,
-        )
-        token = _current_run_scope.set(
-            RunScope(
-                tenant_id=effective_tenant,
-                state=state,
-                aggregate_trace=True,
-                trace_context=ctx,
-            )
-        )
-        prompt = self._extract_prompt(args, kwargs)
-        state.add_step(
-            step_type="thought",
-            title="Workflow Initiated",
-            content=f"Agent '{agent_id}' (tenant='{effective_tenant}') started.",
-        )
-        return effective_tenant, state, prompt, time.monotonic(), token
-
-    def _record_monitored_error(self, state: ExecutionState, exc: BaseException) -> str:
-        if isinstance(exc, CircuitBreakerException):
-            state.add_step(
-                step_type="guardrail",
-                title="Guardrail Triggered",
-                content=f"Execution halted: {exc.reason}",
-            )
-            return _classify_breaker_status(exc)
-        state.add_step(
-            step_type="guardrail",
-            title="Execution Error",
-            content=str(exc),
-        )
-        return "ERROR"
-
-    def _finalize_and_ship(
-        self,
-        agent_id: str,
-        tenant_id: str,
-        model: str,
-        prompt: str,
-        state: ExecutionState,
-        start_ms: float,
-        result: Any,
-        status: str,
-        exception: Optional[BaseException],
-    ) -> None:
-        latency_ms = int((time.monotonic() - start_ms) * 1000)
-        if status == "COMPLETED" and result is not None:
-            if state.was_degraded:
-                status = "DEGRADED"
-            state.add_step(
-                step_type="final",
-                title="Response Completed",
-                content=f"Result: {str(result)[:300]}",
-            )
-
-        guardrail_reason = None
-        circuit_tripped = False
-        if isinstance(exception, CircuitBreakerException):
-            circuit_tripped = True
-            guardrail_reason = exception.reason
-        elif status == "ERROR" and exception is not None:
-            guardrail_reason = str(exception)
-
-        self._ship_trace(
-            agent_id=agent_id,
-            tenant_id=tenant_id,
-            original_model=state.original_model or model,
-            executed_model=state.executed_model or state.degraded_model or model,
-            was_degraded=state.was_degraded,
-            prompt=prompt,
-            state=state,
-            status=status,
-            latency_ms=latency_ms,
-            guardrail_reason=guardrail_reason,
-            circuit_tripped=circuit_tripped,
-        )
-
-    def _run_sync(self, fn, args, kwargs, agent_id, model, tenant_id, breaker) -> Any:
-        effective_tenant, state, prompt, start_ms, token = self._enter_monitored_run(
-            args, kwargs, agent_id, model, tenant_id, breaker
-        )
-        result: Any = None
-        status = "COMPLETED"
-        exception: Optional[BaseException] = None
-        try:
-            result = fn(*args, **kwargs)
-            self._auto_detect_usage(result, state, state.degraded_model or model, effective_tenant)
-        except Exception as exc:
-            status = self._record_monitored_error(state, exc)
-            exception = exc
-        finally:
-            _current_run_scope.reset(token)
-
-        self._finalize_and_ship(
-            agent_id, effective_tenant, model, prompt, state, start_ms, result, status, exception
-        )
-        if exception is not None:
-            raise exception
-        return result
-
-    async def _run_async(self, fn, args, kwargs, agent_id, model, tenant_id, breaker) -> Any:
-        effective_tenant, state, prompt, start_ms, token = self._enter_monitored_run(
-            args, kwargs, agent_id, model, tenant_id, breaker
-        )
-        result: Any = None
-        status = "COMPLETED"
-        exception: Optional[BaseException] = None
-        try:
-            result = await fn(*args, **kwargs)
-            self._auto_detect_usage(result, state, state.degraded_model or model, effective_tenant)
-        except Exception as exc:
-            status = self._record_monitored_error(state, exc)
-            exception = exc
-        finally:
-            _current_run_scope.reset(token)
-
-        self._finalize_and_ship(
-            agent_id, effective_tenant, model, prompt, state, start_ms, result, status, exception
-        )
-        if exception is not None:
-            raise exception
-        return result
-
-    def _auto_detect_usage(
-        self, result: Any, state: ExecutionState, model: str, tenant_id: str = "default"
-    ) -> None:
-        if state.total_tokens > 0:
-            return
-        usage = getattr(result, "usage", None) if not isinstance(result, dict) else result.get("usage")
-        if not usage:
-            return
-        in_tok = (
-            usage.get("prompt_tokens", usage.get("input_tokens", 0))
-            if isinstance(usage, dict)
-            else getattr(usage, "prompt_tokens", getattr(usage, "input_tokens", 0))
-        ) or 0
-        out_tok = (
-            usage.get("completion_tokens", usage.get("output_tokens", 0))
-            if isinstance(usage, dict)
-            else getattr(usage, "completion_tokens", getattr(usage, "output_tokens", 0))
-        ) or 0
-        if in_tok or out_tok:
-            state.input_tokens += in_tok
-            state.output_tokens += out_tok
-            added_cost = calculate_token_cost(model, in_tok, out_tok)
-            state.cost_usd += added_cost
-            if added_cost > 0:
-                self._client.policy_store.record_local_spend(tenant_id, added_cost)
-            if state.hops == 0:
-                state.hops = 1
 
     def _extract_prompt(self, args: tuple, kwargs: dict) -> str:
         for key in ("prompt", "query", "goal", "task", "message", "input"):
@@ -564,7 +517,9 @@ class Brenducate:
                     "step_type": s.get("step_type", "tool"),
                     "title": s.get("title", "Step"),
                     "content": "[redacted: metadata-only mode]",
-                    "tool_call": None,
+                    "tool_call": _sanitize_step_tool_call(
+                        s.get("tool_call"), self.capture_prompts
+                    ),
                 }
                 for i, s in enumerate(state.steps)
             ]
