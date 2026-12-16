@@ -171,8 +171,11 @@ class Brenducate:
         environment: str = "production",
         verbose: bool = False,
         enable_background_sync: bool = True,
+        enable_background_worker: bool = True,
         register_atexit: bool = True,
         capture_prompts: Optional[bool] = None,
+        transport: Optional[Any] = None,
+        async_transport: Optional[Any] = None,
     ) -> None:
         self.api_key = (
             api_key if api_key is not None else os.getenv("BRENDUCATE_API_KEY", "")
@@ -193,7 +196,10 @@ class Brenducate:
             api_key=self.api_key,
             base_url=self.base_url,
             enable_background_sync=(False if self.offline else enable_background_sync),
+            enable_background_worker=(False if self.offline else enable_background_worker),
             register_atexit=(False if self.offline else register_atexit),
+            transport=transport,
+            async_transport=async_transport,
         )
 
     def _create_guardrail(
@@ -267,11 +273,19 @@ class Brenducate:
             breaker=resolved_breaker,
         )
 
+    def sync_policies_now(self, timeout: float = 2.0) -> bool:
+        """Synchronously pull the latest guardrail policy and tenant spend states."""
+        return self._client.sync_policies_now(timeout=timeout)
+
     def flush(self, timeout: float = 2.0) -> int:
         return self._client.flush(timeout=timeout)
 
     async def aflush(self, timeout: float = 2.0) -> int:
         return await self._client.aflush(timeout=timeout)
+
+    def stop(self) -> None:
+        """Stop background telemetry delivery and close the HTTP client without flushing."""
+        self._client.stop()
 
     def close(self) -> None:
         self._client.flush(timeout=2.0)

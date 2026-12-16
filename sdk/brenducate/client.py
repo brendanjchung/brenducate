@@ -236,6 +236,16 @@ def _atexit_flush(client_ref: "weakref.ref[BrenducateClient]") -> None:
             pass
 
 
+class _BorrowedAsyncTransport(httpx.AsyncBaseTransport):
+    """Delegates async requests without closing a caller-owned transport after aflush()."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._inner.handle_async_request(request)
+
+
 class BrenducateClient:
     """
     Non-blocking HTTP telemetry client & background policy syncer.
@@ -247,9 +257,12 @@ class BrenducateClient:
         api_key: str,
         base_url: str,
         enable_background_sync: bool = True,
+        enable_background_worker: bool = True,
         sync_interval_s: float = 20.0,
         register_atexit: bool = True,
         max_queue_size: int = 2000,
+        transport: Optional[httpx.BaseTransport] = None,
+        async_transport: Optional[httpx.AsyncBaseTransport] = None,
     ) -> None:
         self.api_key = (api_key or "").strip()
         self.offline: bool = not bool(self.api_key)
@@ -259,6 +272,7 @@ class BrenducateClient:
         self.base_url = cleaned_url
         self.sync_interval_s = max(5.0, sync_interval_s)
         self.enable_background_sync = False if self.offline else enable_background_sync
+        self.enable_background_worker = False if self.offline else enable_background_worker
         self._headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -273,16 +287,30 @@ class BrenducateClient:
         self._worker_thread: Optional[threading.Thread] = None
         self.policy_store = PolicyStore()
 
+        self._transport = transport
+        self._async_transport = async_transport
         self._http_client: Optional[httpx.Client] = None
         if not self.offline:
-            self._start_worker()
+            if self.enable_background_worker:
+                self._start_worker()
             if register_atexit:
                 atexit.register(_atexit_flush, weakref.ref(self))
 
     def _get_client(self, timeout: float = 3.0) -> httpx.Client:
         if self._http_client is None or self._http_client.is_closed:
-            self._http_client = httpx.Client(timeout=timeout, follow_redirects=True)
+            client_kwargs: Dict[str, Any] = {
+                "timeout": timeout,
+                "follow_redirects": True,
+            }
+            if self._transport is not None:
+                client_kwargs["transport"] = self._transport
+            self._http_client = httpx.Client(**client_kwargs)
         return self._http_client
+
+    def _build_batch_request(self, batch: List[Dict[str, Any]]) -> Tuple[str, Dict[str, Any]]:
+        if len(batch) == 1:
+            return f"{self.base_url}/v1/telemetry/traces", batch[0]
+        return f"{self.base_url}/v1/telemetry/traces/batch", {"traces": batch}
 
     def _start_worker(self) -> None:
         if self._worker_thread is not None and self._worker_thread.is_alive():
@@ -377,22 +405,15 @@ class BrenducateClient:
     def _post_batch_sync(self, batch: List[Dict[str, Any]], timeout: float = 3.0) -> str:
         if not batch:
             return "accepted"
+        url, body = self._build_batch_request(batch)
         try:
             client = self._get_client(timeout=timeout)
-            if len(batch) == 1:
-                res = client.post(
-                    f"{self.base_url}/v1/telemetry/traces",
-                    json=batch[0],
-                    headers=self._headers,
-                    timeout=timeout,
-                )
-            else:
-                res = client.post(
-                    f"{self.base_url}/v1/telemetry/traces/batch",
-                    json={"traces": batch},
-                    headers=self._headers,
-                    timeout=timeout,
-                )
+            res = client.post(
+                url,
+                json=body,
+                headers=self._headers,
+                timeout=timeout,
+            )
             return self._handle_ingest_response(res, batch)
         except Exception:
             self._requeue_batch(batch)
@@ -401,20 +422,20 @@ class BrenducateClient:
     async def _post_batch_async(self, batch: List[Dict[str, Any]], timeout: float = 3.0) -> str:
         if not batch:
             return "accepted"
+        url, body = self._build_batch_request(batch)
+        client_kwargs: Dict[str, Any] = {
+            "timeout": timeout,
+            "follow_redirects": True,
+        }
+        if self._async_transport is not None:
+            client_kwargs["transport"] = _BorrowedAsyncTransport(self._async_transport)
         try:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-                if len(batch) == 1:
-                    res = await client.post(
-                        f"{self.base_url}/v1/telemetry/traces",
-                        json=batch[0],
-                        headers=self._headers,
-                    )
-                else:
-                    res = await client.post(
-                        f"{self.base_url}/v1/telemetry/traces/batch",
-                        json={"traces": batch},
-                        headers=self._headers,
-                    )
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                res = await client.post(
+                    url,
+                    json=body,
+                    headers=self._headers,
+                )
                 return self._handle_ingest_response(res, batch)
         except Exception:
             self._requeue_batch(batch)
