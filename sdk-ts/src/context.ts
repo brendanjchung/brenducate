@@ -136,23 +136,13 @@ export function hasNativeAsyncContext(): boolean {
 }
 
 class ManagedContextStore<T> implements AsyncContextStore<T> {
-  private nativeStore: AsyncContextStore<T> | null = null;
-  private nativeCtorUsed: AsyncLocalStorageCtor | null = null;
-  private fallbackStore: GuardedFallbackContextStore<T> | null = null;
+  private delegate: AsyncContextStore<T> | null = null;
 
   private getDelegate(): AsyncContextStore<T> {
+    if (this.delegate) return this.delegate;
     const ctor = resolveAsyncLocalStorageCtor();
-    if (ctor) {
-      if (!this.nativeStore || this.nativeCtorUsed !== ctor) {
-        this.nativeStore = new ctor<T>();
-        this.nativeCtorUsed = ctor;
-      }
-      return this.nativeStore;
-    }
-    if (!this.fallbackStore) {
-      this.fallbackStore = new GuardedFallbackContextStore<T>();
-    }
-    return this.fallbackStore;
+    this.delegate = ctor ? new ctor<T>() : new GuardedFallbackContextStore<T>();
+    return this.delegate;
   }
 
   getStore(): T | undefined {

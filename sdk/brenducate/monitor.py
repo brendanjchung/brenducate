@@ -1,8 +1,8 @@
 """
-Brenducate SDK — Core Monitor, Tenant Context, & Trace Runner
+Brenducate SDK — Core Monitor, Unified RunScope, & Trace Runner
 
 Supports:
-  - `with sentinel.tenant("acme_corp"):` for clean multi-tenant attribution
+  - `with sentinel.tenant("acme_corp"):` for clean multi-tenant attribution & scoped breakers
   - `with sentinel.trace(agent_id="bot", tenant_id="acme_corp"):`
   - `@sentinel.monitor(agent_id="bot", tenant_id="acme_corp")` (sync & async)
   - `sentinel.flush()` / `await sentinel.aflush()` for serverless runtimes
@@ -14,7 +14,7 @@ import inspect
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Tuple
 
 from .circuit_breaker import CircuitBreaker, CircuitBreakerException, ExecutionState
 from .client import BrenducateClient
@@ -23,7 +23,7 @@ from .pricing import calculate_token_cost
 
 @dataclass
 class TraceContext:
-    """Active execution context propagated across async tasks and threads via ContextVar."""
+    """Active trace execution context propagated across async tasks and threads."""
 
     agent_id: str
     tenant_id: str
@@ -33,17 +33,26 @@ class TraceContext:
     pulse: "Brenducate"
 
 
-_current_trace_context: contextvars.ContextVar[Optional[TraceContext]] = (
-    contextvars.ContextVar("_current_trace_context", default=None)
+@dataclass
+class RunScope:
+    """Unified per-request scope stored in a single ContextVar for both tenant() and trace()."""
+
+    tenant_id: str
+    state: ExecutionState
+    aggregate_trace: bool = False
+    trace_context: Optional[TraceContext] = None
+
+
+_current_run_scope: contextvars.ContextVar[Optional[RunScope]] = (
+    contextvars.ContextVar("_current_run_scope", default=None)
 )
 
-_current_tenant_id: contextvars.ContextVar[Optional[str]] = (
-    contextvars.ContextVar("_current_tenant_id", default=None)
-)
 
-_current_tenant_state: contextvars.ContextVar[Optional[ExecutionState]] = (
-    contextvars.ContextVar("_current_tenant_state", default=None)
-)
+def _classify_breaker_status(exc: CircuitBreakerException) -> str:
+    lower = str(exc.reason).lower()
+    if "daily" in lower or "blocked" in lower:
+        return "BUDGET_BLOCKED"
+    return "CIRCUIT_KILLED"
 
 
 class _TenantScope:
@@ -52,18 +61,15 @@ class _TenantScope:
     def __init__(self, tenant_id: str) -> None:
         self.tenant_id = tenant_id
         self._token: Optional[contextvars.Token] = None
-        self._state_token: Optional[contextvars.Token] = None
 
     def __enter__(self) -> str:
-        self._token = _current_tenant_id.set(self.tenant_id)
-        self._state_token = _current_tenant_state.set(ExecutionState())
+        scope = RunScope(tenant_id=self.tenant_id, state=ExecutionState(), aggregate_trace=False)
+        self._token = _current_run_scope.set(scope)
         return self.tenant_id
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        if self._state_token is not None:
-            _current_tenant_state.reset(self._state_token)
         if self._token is not None:
-            _current_tenant_id.reset(self._token)
+            _current_run_scope.reset(self._token)
         return False
 
     async def __aenter__(self) -> str:
@@ -91,8 +97,7 @@ class _TraceContextManager:
         self.breaker = breaker
         self.state = ExecutionState(original_model=model, executed_model=model)
         self.start_ms = 0.0
-        self._ctx_token: Optional[contextvars.Token] = None
-        self._tenant_token: Optional[contextvars.Token] = None
+        self._token: Optional[contextvars.Token] = None
 
     def __enter__(self) -> "_TraceContextManager":
         self.start_ms = time.monotonic()
@@ -104,18 +109,21 @@ class _TraceContextManager:
             state=self.state,
             pulse=self.pulse,
         )
-        self._ctx_token = _current_trace_context.set(ctx)
-        self._tenant_token = _current_tenant_id.set(self.tenant_id)
+        scope = RunScope(
+            tenant_id=self.tenant_id,
+            state=self.state,
+            aggregate_trace=True,
+            trace_context=ctx,
+        )
+        self._token = _current_run_scope.set(scope)
         return self
 
     def record_step(self, *args, **kwargs) -> None:
         self.pulse.record_step(*args, **kwargs)
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        if self._ctx_token is not None:
-            _current_trace_context.reset(self._ctx_token)
-        if self._tenant_token is not None:
-            _current_tenant_id.reset(self._tenant_token)
+        if self._token is not None:
+            _current_run_scope.reset(self._token)
 
         latency_ms = int((time.monotonic() - self.start_ms) * 1000)
         status = "DEGRADED" if self.state.was_degraded else "COMPLETED"
@@ -123,7 +131,7 @@ class _TraceContextManager:
         guardrail_reason = None
 
         if exc_type and issubclass(exc_type, CircuitBreakerException):
-            status = "BUDGET_BLOCKED" if "daily" in str(exc_val.reason).lower() or "blocked" in str(exc_val.reason).lower() else "CIRCUIT_KILLED"
+            status = _classify_breaker_status(exc_val)
             circuit_tripped = True
             guardrail_reason = exc_val.reason
 
@@ -152,14 +160,7 @@ class _TraceContextManager:
 class Brenducate:
     """
     Main SDK entry point for Brenducate Per-Tenant Margin Guardrails.
-
-    Args:
-        api_key:                Your `br_live_...` API key (or BRENDUCATE_API_KEY env var).
-        base_url:               Backend URL (defaults to https://brenducate.com or BRENDUCATE_BASE_URL).
-        environment:            "production", "staging", or "development".
-        verbose:                Print concise trace summaries to stdout.
-        enable_background_sync: Poll tenant budgets/policies in background (60s interval).
-        register_atexit:        Flush queued traces cleanly on process shutdown.
+    Omit `api_key` / `BRENDUCATE_API_KEY` to run 100% locally/offline.
     """
 
     def __init__(
@@ -194,30 +195,33 @@ class Brenducate:
             register_atexit=(False if self.offline else register_atexit),
         )
 
-    def redact_text(self, text: Optional[str], placeholder: str = "[redacted: metadata-only mode]") -> str:
+    def redact_text(
+        self, text: Optional[str], placeholder: str = "[redacted: metadata-only mode]"
+    ) -> str:
         """Strip prompt/response bodies when metadata-only privacy mode is active."""
-        if self.capture_prompts:
-            return text or ""
-        return placeholder
+        return (text or "") if self.capture_prompts else placeholder
+
+    @classmethod
+    def get_current_scope(cls) -> Optional[RunScope]:
+        return _current_run_scope.get()
 
     @classmethod
     def get_current_context(cls) -> Optional[TraceContext]:
-        return _current_trace_context.get()
+        scope = _current_run_scope.get()
+        return scope.trace_context if scope else None
 
     @classmethod
     def get_current_tenant_id(cls) -> Optional[str]:
-        tid = _current_tenant_id.get()
-        if tid:
-            return tid
-        ctx = _current_trace_context.get()
-        return ctx.tenant_id if ctx else None
+        scope = _current_run_scope.get()
+        return scope.tenant_id if scope else None
 
     @classmethod
     def get_current_tenant_state(cls) -> Optional[ExecutionState]:
-        return _current_tenant_state.get()
+        scope = _current_run_scope.get()
+        return scope.state if (scope and not scope.aggregate_trace) else None
 
     def tenant(self, tenant_id: str) -> _TenantScope:
-        """Bind end-customer `tenant_id` for all nested LLM calls."""
+        """Bind end-customer `tenant_id` (and scoped per-run breakers) for all nested LLM calls."""
         return _TenantScope(tenant_id=tenant_id)
 
     def trace(
@@ -228,7 +232,7 @@ class Brenducate:
         circuit_breaker: Optional[CircuitBreaker] = None,
     ) -> _TraceContextManager:
         """Sync & async context manager wrapping a multi-step agent execution."""
-        effective_tenant = tenant_id or _current_tenant_id.get() or "default"
+        effective_tenant = tenant_id or self.get_current_tenant_id() or "default"
         resolved_breaker = self._client.policy_store.resolve_breaker(circuit_breaker)
         return _TraceContextManager(
             pulse=self,
@@ -239,11 +243,9 @@ class Brenducate:
         )
 
     def flush(self, timeout: float = 2.0) -> int:
-        """Synchronously flush all pending telemetry events (recommended in AWS Lambda / Modal)."""
         return self._client.flush(timeout=timeout)
 
     async def aflush(self, timeout: float = 2.0) -> int:
-        """Asynchronously flush all pending telemetry events."""
         return await self._client.aflush(timeout=timeout)
 
     def close(self) -> None:
@@ -264,10 +266,9 @@ class Brenducate:
         cost_usd: Optional[float] = None,
     ) -> None:
         """Manually record a step inside an active `@monitor` or `with trace(...)` run."""
-        ctx = _current_trace_context.get()
+        ctx = self.get_current_context()
         if not ctx:
             return
-
         prev_cost = ctx.state.cost_usd
         try:
             ctx.state.record_hop(
@@ -320,6 +321,59 @@ class Brenducate:
 
         return decorator
 
+    def _enter_monitored_run(
+        self,
+        args: tuple,
+        kwargs: dict,
+        agent_id: str,
+        model: str,
+        tenant_id: Optional[str],
+        breaker: CircuitBreaker,
+    ) -> Tuple[str, ExecutionState, str, float, contextvars.Token]:
+        effective_tenant = (
+            kwargs.get("tenant_id") or tenant_id or self.get_current_tenant_id() or "default"
+        )
+        resolved_breaker = self._client.policy_store.resolve_breaker(breaker)
+        state = ExecutionState(original_model=model, executed_model=model)
+        ctx = TraceContext(
+            agent_id=agent_id,
+            tenant_id=effective_tenant,
+            model=model,
+            breaker=resolved_breaker,
+            state=state,
+            pulse=self,
+        )
+        token = _current_run_scope.set(
+            RunScope(
+                tenant_id=effective_tenant,
+                state=state,
+                aggregate_trace=True,
+                trace_context=ctx,
+            )
+        )
+        prompt = self._extract_prompt(args, kwargs)
+        state.add_step(
+            step_type="thought",
+            title="Workflow Initiated",
+            content=f"Agent '{agent_id}' (tenant='{effective_tenant}') started.",
+        )
+        return effective_tenant, state, prompt, time.monotonic(), token
+
+    def _record_monitored_error(self, state: ExecutionState, exc: BaseException) -> str:
+        if isinstance(exc, CircuitBreakerException):
+            state.add_step(
+                step_type="guardrail",
+                title="Guardrail Triggered",
+                content=f"Execution halted: {exc.reason}",
+            )
+            return _classify_breaker_status(exc)
+        state.add_step(
+            step_type="guardrail",
+            title="Execution Error",
+            content=str(exc),
+        )
+        return "ERROR"
+
     def _finalize_and_ship(
         self,
         agent_id: str,
@@ -364,151 +418,47 @@ class Brenducate:
             circuit_tripped=circuit_tripped,
         )
 
-    def _run_sync(
-        self,
-        fn: Callable,
-        args: tuple,
-        kwargs: dict,
-        agent_id: str,
-        model: str,
-        tenant_id: Optional[str],
-        breaker: CircuitBreaker,
-    ) -> Any:
-        effective_tenant = (
-            kwargs.get("tenant_id") or tenant_id or _current_tenant_id.get() or "default"
+    def _run_sync(self, fn, args, kwargs, agent_id, model, tenant_id, breaker) -> Any:
+        effective_tenant, state, prompt, start_ms, token = self._enter_monitored_run(
+            args, kwargs, agent_id, model, tenant_id, breaker
         )
-        resolved_breaker = self._client.policy_store.resolve_breaker(breaker)
-        state = ExecutionState(original_model=model, executed_model=model)
-        ctx = TraceContext(
-            agent_id=agent_id,
-            tenant_id=effective_tenant,
-            model=model,
-            breaker=resolved_breaker,
-            state=state,
-            pulse=self,
-        )
-        ctx_token = _current_trace_context.set(ctx)
-        tenant_token = _current_tenant_id.set(effective_tenant)
-        start_ms = time.monotonic()
-        prompt = self._extract_prompt(args, kwargs)
-        result = None
+        result: Any = None
         status = "COMPLETED"
         exception: Optional[BaseException] = None
-
-        state.add_step(
-            step_type="thought",
-            title="Workflow Initiated",
-            content=f"Agent '{agent_id}' (tenant='{effective_tenant}') started.",
-        )
-
         try:
             result = fn(*args, **kwargs)
             self._auto_detect_usage(result, state, state.degraded_model or model, effective_tenant)
-        except CircuitBreakerException as e:
-            status = "BUDGET_BLOCKED" if "daily" in e.reason.lower() or "blocked" in e.reason.lower() else "CIRCUIT_KILLED"
-            exception = e
-            state.add_step(
-                step_type="guardrail",
-                title="Guardrail Triggered",
-                content=f"Execution halted: {e.reason}",
-            )
-        except Exception as e:
-            status = "ERROR"
-            exception = e
-            state.add_step(
-                step_type="guardrail",
-                title="Execution Error",
-                content=str(e),
-            )
+        except Exception as exc:
+            status = self._record_monitored_error(state, exc)
+            exception = exc
         finally:
-            _current_trace_context.reset(ctx_token)
-            _current_tenant_id.reset(tenant_token)
+            _current_run_scope.reset(token)
 
         self._finalize_and_ship(
-            agent_id=agent_id,
-            tenant_id=effective_tenant,
-            model=model,
-            prompt=prompt,
-            state=state,
-            start_ms=start_ms,
-            result=result,
-            status=status,
-            exception=exception,
+            agent_id, effective_tenant, model, prompt, state, start_ms, result, status, exception
         )
         if exception is not None:
             raise exception
         return result
 
-    async def _run_async(
-        self,
-        fn: Callable,
-        args: tuple,
-        kwargs: dict,
-        agent_id: str,
-        model: str,
-        tenant_id: Optional[str],
-        breaker: CircuitBreaker,
-    ) -> Any:
-        effective_tenant = (
-            kwargs.get("tenant_id") or tenant_id or _current_tenant_id.get() or "default"
+    async def _run_async(self, fn, args, kwargs, agent_id, model, tenant_id, breaker) -> Any:
+        effective_tenant, state, prompt, start_ms, token = self._enter_monitored_run(
+            args, kwargs, agent_id, model, tenant_id, breaker
         )
-        resolved_breaker = self._client.policy_store.resolve_breaker(breaker)
-        state = ExecutionState(original_model=model, executed_model=model)
-        ctx = TraceContext(
-            agent_id=agent_id,
-            tenant_id=effective_tenant,
-            model=model,
-            breaker=resolved_breaker,
-            state=state,
-            pulse=self,
-        )
-        ctx_token = _current_trace_context.set(ctx)
-        tenant_token = _current_tenant_id.set(effective_tenant)
-        start_ms = time.monotonic()
-        prompt = self._extract_prompt(args, kwargs)
-        result = None
+        result: Any = None
         status = "COMPLETED"
         exception: Optional[BaseException] = None
-
-        state.add_step(
-            step_type="thought",
-            title="Workflow Initiated",
-            content=f"Agent '{agent_id}' (tenant='{effective_tenant}') started.",
-        )
-
         try:
             result = await fn(*args, **kwargs)
             self._auto_detect_usage(result, state, state.degraded_model or model, effective_tenant)
-        except CircuitBreakerException as e:
-            status = "BUDGET_BLOCKED" if "daily" in e.reason.lower() or "blocked" in e.reason.lower() else "CIRCUIT_KILLED"
-            exception = e
-            state.add_step(
-                step_type="guardrail",
-                title="Guardrail Triggered",
-                content=f"Execution halted: {e.reason}",
-            )
-        except Exception as e:
-            status = "ERROR"
-            exception = e
-            state.add_step(
-                step_type="guardrail",
-                title="Execution Error",
-                content=str(e),
-            )
+        except Exception as exc:
+            status = self._record_monitored_error(state, exc)
+            exception = exc
         finally:
-            _current_trace_context.reset(ctx_token)
-            _current_tenant_id.reset(tenant_token)
+            _current_run_scope.reset(token)
 
         self._finalize_and_ship(
-            agent_id=agent_id,
-            tenant_id=effective_tenant,
-            model=model,
-            prompt=prompt,
-            state=state,
-            start_ms=start_ms,
-            result=result,
-            status=status,
-            exception=exception,
+            agent_id, effective_tenant, model, prompt, state, start_ms, result, status, exception
         )
         if exception is not None:
             raise exception

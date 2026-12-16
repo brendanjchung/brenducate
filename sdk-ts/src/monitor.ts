@@ -16,6 +16,7 @@ import {
 } from "./circuitBreaker.js";
 import { BrenducateClient, FetchLike, IngestTracePayload } from "./client.js";
 import { createContextStore } from "./context.js";
+import { evaluatePreCallGuardrails } from "./guardrail.js";
 import { calculateCost } from "./pricing.js";
 
 export interface TraceContext {
@@ -27,9 +28,14 @@ export interface TraceContext {
   pulse: Brenducate;
 }
 
-const traceContextStore = createContextStore<TraceContext>();
-const tenantIdStore = createContextStore<string>();
-const tenantRunStateStore = createContextStore<ExecutionState>();
+export interface RunScope {
+  tenantId: string;
+  state: ExecutionState;
+  aggregateTrace: boolean;
+  traceContext?: TraceContext;
+}
+
+const runScopeStore = createContextStore<RunScope>();
 
 function readEnv(key: string): string | undefined {
   try {
@@ -122,18 +128,21 @@ export class Brenducate {
     });
   }
 
+  static getCurrentScope(): RunScope | undefined {
+    return runScopeStore.getStore();
+  }
+
   static getCurrentContext(): TraceContext | undefined {
-    return traceContextStore.getStore();
+    return runScopeStore.getStore()?.traceContext;
   }
 
   static getCurrentTenantId(): string | undefined {
-    const tid = tenantIdStore.getStore();
-    if (tid) return tid;
-    return traceContextStore.getStore()?.tenantId;
+    return runScopeStore.getStore()?.tenantId;
   }
 
   static getCurrentTenantRunState(): ExecutionState | undefined {
-    return tenantRunStateStore.getStore();
+    const scope = runScopeStore.getStore();
+    return scope && !scope.aggregateTrace ? scope.state : undefined;
   }
 
   redactText(
@@ -151,9 +160,13 @@ export class Brenducate {
    * outside `trace(...)`) for all nested LLM calls inside `fn`.
    */
   withTenant<T>(tenantId: string, fn: () => T): T {
-    const runState = new ExecutionState();
-    return tenantIdStore.run(tenantId, () =>
-      tenantRunStateStore.run(runState, fn)
+    return runScopeStore.run(
+      {
+        tenantId,
+        state: new ExecutionState(),
+        aggregateTrace: false,
+      },
+      fn
     );
   }
 
@@ -190,8 +203,14 @@ export class Brenducate {
     let guardrailReason: string | null = null;
 
     try {
-      const result = await tenantIdStore.run(effectiveTenant, () =>
-        traceContextStore.run(ctx, () => fn(ctx))
+      const result = await runScopeStore.run(
+        {
+          tenantId: effectiveTenant,
+          state,
+          aggregateTrace: true,
+          traceContext: ctx,
+        },
+        () => fn(ctx)
       );
       status = state.wasDegraded ? "DEGRADED" : "COMPLETED";
       return result;
@@ -280,70 +299,20 @@ export class Brenducate {
     requestedModel: string,
     options: { tenantId?: string; circuitBreaker?: CircuitBreaker } = {}
   ): ResolvedModelResult {
-    const tenantId =
-      options.tenantId ?? Brenducate.getCurrentTenantId() ?? "default";
-    const ctx = Brenducate.getCurrentContext();
-    const runState = ctx?.state ?? Brenducate.getCurrentTenantRunState();
-    const effectiveBreaker = this._client.policyStore.resolveBreaker(
-      ctx?.breaker ?? options.circuitBreaker
-    );
-
-    const decision = this._client.policyStore.checkTenant(
+    const scope = Brenducate.getCurrentScope();
+    const tenantId = options.tenantId ?? scope?.tenantId ?? "default";
+    const prepared = evaluatePreCallGuardrails({
+      pulse: this,
+      scope,
       tenantId,
       requestedModel,
-      effectiveBreaker.fallbackMap
-    );
-
-    if (decision.action === "block") {
-      throw new TenantBudgetExceededError({
-        reason: decision.reason ?? `Tenant '${tenantId}' exceeded daily cap.`,
-        hops: runState?.hops ?? 0,
-        costUsd: runState?.costUsd ?? 0,
-        tokens: runState?.totalTokens ?? 0,
-        tenantId,
-      });
-    }
-
-    if (runState?.degradedModel) {
-      return {
-        action: "degrade",
-        model: runState.degradedModel,
-        wasDegraded:
-          runState.degradedModel.toLowerCase() !== requestedModel.toLowerCase(),
-        reason: "Run-level sticky Smart Degradation active.",
-      };
-    }
-
-    if (runState) {
-      const stepDown = runState.maybeActivateDegradation(
-        requestedModel,
-        effectiveBreaker
-      );
-      if (stepDown) {
-        return {
-          action: "degrade",
-          model: stepDown,
-          wasDegraded: true,
-          reason: `Run soft cap reached; stepping down ${requestedModel} -> ${stepDown}.`,
-        };
-      }
-    }
-
-    if (decision.action === "degrade") {
-      return {
-        action: "degrade",
-        model: decision.targetModel,
-        wasDegraded:
-          decision.targetModel.toLowerCase() !== requestedModel.toLowerCase(),
-        reason: decision.reason,
-      };
-    }
-
+      breaker: options.circuitBreaker,
+    });
     return {
-      action: "allow",
-      model: requestedModel,
-      wasDegraded: false,
-      reason: null,
+      action: prepared.wasDegraded ? "degrade" : "allow",
+      model: prepared.executedModel,
+      wasDegraded: prepared.wasDegraded,
+      reason: prepared.reason,
     };
   }
 

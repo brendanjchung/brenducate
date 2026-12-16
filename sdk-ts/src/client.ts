@@ -132,21 +132,9 @@ export class PolicyStore {
     if (data.policy && typeof data.policy === "object") {
       this.policy = { ...data.policy };
     }
-    const rolledOver = this.handlePeriodRollover(data.period_date);
+    this.handlePeriodRollover(data.period_date);
     if (data.tenants && typeof data.tenants === "object") {
-      const nextTenants: Record<string, SyncedTenantState> = {};
-      for (const [tid, incoming] of Object.entries(data.tenants)) {
-        const prev = rolledOver ? undefined : this.tenants[tid];
-        nextTenants[tid] = {
-          spent_today_usd: Math.max(
-            Number(prev?.spent_today_usd ?? 0),
-            Number(incoming.spent_today_usd ?? 0)
-          ),
-          status: incoming.status,
-          override_mode: incoming.override_mode,
-        };
-      }
-      this.tenants = nextTenants;
+      this.tenants = { ...data.tenants };
       // Server snapshot includes everything previously acknowledged; clear only ackedPendingSync.
       // Unacknowledged spend (`localSpendDelta`) is intentionally preserved until its batch is acked!
       this.ackedPendingSync = {};
@@ -157,6 +145,16 @@ export class PolicyStore {
   recordLocalSpend(tenantId: string, costUsd: number): void {
     if (!tenantId || costUsd <= 0) return;
     this.localSpendDelta[tenantId] = (this.localSpendDelta[tenantId] ?? 0) + costUsd;
+  }
+
+  reconcileDroppedSpend(tenantId: string, costUsd: number): void {
+    if (!tenantId || costUsd <= 0) return;
+    const remaining = Math.max(0, (this.localSpendDelta[tenantId] ?? 0) - costUsd);
+    if (remaining <= 1e-9) {
+      delete this.localSpendDelta[tenantId];
+    } else {
+      this.localSpendDelta[tenantId] = remaining;
+    }
   }
 
   applyIngestSync(
@@ -358,7 +356,13 @@ export class BrenducateClient {
       ? payload
       : { ...payload, event_id: generateEventId() };
     if (this.queue.length >= this.maxQueueSize) {
-      this.queue.shift(); // Fail-open drop oldest
+      const evicted = this.queue.shift(); // Fail-open drop oldest & reconcile its local delta
+      if (evicted) {
+        this.policyStore.reconcileDroppedSpend(
+          evicted.tenant_id || "default",
+          Number(evicted.cost_usd ?? 0)
+        );
+      }
     }
     this.queue.push(item);
   }
@@ -399,7 +403,13 @@ export class BrenducateClient {
     if (batch.length === 0) return;
     this.queue.unshift(...batch);
     if (this.queue.length > this.maxQueueSize) {
-      this.queue.length = this.maxQueueSize;
+      const evicted = this.queue.splice(this.maxQueueSize);
+      for (const item of evicted) {
+        this.policyStore.reconcileDroppedSpend(
+          item.tenant_id || "default",
+          Number(item.cost_usd ?? 0)
+        );
+      }
     }
   }
 

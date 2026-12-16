@@ -62,20 +62,13 @@ class PolicyStore:
         with self._lock:
             if isinstance(data.get("policy"), dict):
                 self.policy = dict(data["policy"])
-            rolled_over = self._handle_period_rollover_locked(data.get("period_date"))
+            self._handle_period_rollover_locked(data.get("period_date"))
             if isinstance(data.get("tenants"), dict):
-                next_tenants: Dict[str, Dict[str, Any]] = {}
-                for tid, incoming in data["tenants"].items():
-                    if not isinstance(incoming, dict):
-                        continue
-                    prev = None if rolled_over else self.tenants.get(tid)
-                    merged = dict(incoming)
-                    merged["spent_today_usd"] = max(
-                        float((prev or {}).get("spent_today_usd", 0.0) or 0.0),
-                        float(incoming.get("spent_today_usd", 0.0) or 0.0),
-                    )
-                    next_tenants[tid] = merged
-                self.tenants = next_tenants
+                self.tenants = {
+                    tid: dict(incoming)
+                    for tid, incoming in data["tenants"].items()
+                    if isinstance(incoming, dict)
+                }
                 # Clear only previously acked spend; preserve unacknowledged local spend!
                 self.acked_pending_sync.clear()
             self.last_sync_at = time.monotonic()
@@ -87,6 +80,16 @@ class PolicyStore:
             self.local_spend_delta[tenant_id] = (
                 self.local_spend_delta.get(tenant_id, 0.0) + cost_usd
             )
+
+    def reconcile_dropped_spend(self, tenant_id: str, cost_usd: float) -> None:
+        if not tenant_id or cost_usd <= 0:
+            return
+        with self._lock:
+            remaining = max(0.0, self.local_spend_delta.get(tenant_id, 0.0) - cost_usd)
+            if remaining <= 1e-9:
+                self.local_spend_delta.pop(tenant_id, None)
+            else:
+                self.local_spend_delta[tenant_id] = remaining
 
     def apply_ingest_sync(
         self,
@@ -262,7 +265,7 @@ class BrenducateClient:
             "User-Agent": "brenducate-sdk/0.2.5",
         }
         self._max_queue_size = max(1, max_queue_size)
-        self._queue: Deque[Dict[str, Any]] = deque(maxlen=self._max_queue_size)
+        self._queue: Deque[Dict[str, Any]] = deque()
         self._queue_lock = threading.Lock()
         self._warned_codes: set = set()
         self._stop_event = threading.Event()
@@ -307,8 +310,16 @@ class BrenducateClient:
         item = dict(payload)
         if not item.get("event_id"):
             item["event_id"] = str(uuid.uuid4())
+        evicted: Optional[Dict[str, Any]] = None
         with self._queue_lock:
+            if len(self._queue) >= self._max_queue_size:
+                evicted = self._queue.popleft()
             self._queue.append(item)
+        if evicted is not None:
+            self.policy_store.reconcile_dropped_spend(
+                str(evicted.get("tenant_id") or "default"),
+                float(evicted.get("cost_usd", 0.0) or 0.0),
+            )
 
     def _drain_batch(self, max_items: int = 50) -> List[Dict[str, Any]]:
         batch: List[Dict[str, Any]] = []
@@ -320,12 +331,18 @@ class BrenducateClient:
     def _requeue_batch(self, batch: List[Dict[str, Any]]) -> None:
         if not batch:
             return
+        dropped: List[Dict[str, Any]] = []
         with self._queue_lock:
             available = max(0, self._max_queue_size - len(self._queue))
-            if available <= 0:
-                return
             to_restore = batch[:available]
-            self._queue.extendleft(reversed(to_restore))
+            dropped = batch[available:]
+            if to_restore:
+                self._queue.extendleft(reversed(to_restore))
+        for item in dropped:
+            self.policy_store.reconcile_dropped_spend(
+                str(item.get("tenant_id") or "default"),
+                float(item.get("cost_usd", 0.0) or 0.0),
+            )
 
     def _handle_ingest_response(self, res: httpx.Response, batch: List[Dict[str, Any]]) -> str:
         if 200 <= res.status_code < 300:
