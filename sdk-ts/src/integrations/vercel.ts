@@ -1,31 +1,29 @@
 /**
- * Brenducate TypeScript SDK — Vercel AI SDK (`ai`) Middleware & Model Wrapper
+ * Brenducate TypeScript SDK — Vercel AI SDK Provider Adapter
  *
- * Works seamlessly across Vercel AI SDK v3, v4, v5, and v6 language model shapes
- * with zero runtime dependency on `ai`.
+ * Pure protocol translator over `CallGuardrail` for Next.js / Edge / Node apps
+ * using Vercel AI SDK (`ai` v3 / v4 / v5) via `brenducateMiddleware` or `wrapVercelModel`.
  */
 
-import { CircuitBreaker, CircuitBreakerError } from "../circuitBreaker.js";
+import { CircuitBreaker } from "../circuitBreaker.js";
 import {
   asRecord,
-  completeCall,
-  evaluatePreCallGuardrails,
-  extractMessagesPrompt,
+  CompletedCallData,
   isAlreadyWrapped,
   markWrapped,
-  PreparedGuardrailCall,
-  shipBlockedCall,
+  ResolvedDegradation,
+  StreamInspector,
+  ToolCallDescriptor,
 } from "../guardrail.js";
 import { Brenducate } from "../monitor.js";
 import { extractVercelUsage } from "../pricing.js";
-import { ToolCallDescriptor } from "../toolFingerprint.js";
 
 export interface VercelLanguageModelLike {
   modelId: string;
   provider?: string;
   specificationVersion?: string;
-  doGenerate: (options: Record<string, unknown>) => Promise<Record<string, any>>;
-  doStream: (options: Record<string, unknown>) => Promise<Record<string, any>>;
+  doGenerate: (params: Record<string, unknown>) => Promise<Record<string, any>>;
+  doStream: (params: Record<string, unknown>) => Promise<Record<string, any>>;
   [key: string]: unknown;
 }
 
@@ -37,15 +35,28 @@ export interface BrenducateVercelOptions {
   agentId?: string;
   tenantId?: string;
   circuitBreaker?: CircuitBreaker;
-  /** Optional cheaper same-family Vercel AI SDK language model instance for Smart Degradation. */
+  /** Optional same-family fallback model instance used when Smart Degradation activates. */
   fallbackModel?: VercelLanguageModelLike;
-  /** Dynamic resolver returning a Vercel AI SDK model for the degraded model ID. */
-  resolveFallbackModel?: (degradedModelId: string) => VercelLanguageModelLike | null | undefined;
+  /** Optional factory resolving a stepped-down model name (e.g. `gpt-5-mini`) to a Vercel model instance. */
+  resolveFallbackModel?: (targetModelId: string) => VercelLanguageModelLike | null | undefined;
 }
 
 function extractVercelPrompt(params: Record<string, unknown>): string {
-  if (typeof params.prompt === "string") return params.prompt.slice(0, 500);
-  return extractMessagesPrompt(params.prompt);
+  const prompt = params.prompt;
+  if (typeof prompt === "string") return prompt.slice(0, 500);
+  if (Array.isArray(prompt) && prompt.length > 0) {
+    const last = asRecord(prompt[prompt.length - 1]);
+    const content = last?.content;
+    if (Array.isArray(content)) {
+      return content
+        .map((c) => String(asRecord(c)?.text ?? ""))
+        .filter(Boolean)
+        .join(" ")
+        .slice(0, 500);
+    }
+    return String(content ?? "").slice(0, 500);
+  }
+  return "";
 }
 
 function extractVercelToolCalls(result: unknown): ToolCallDescriptor[] {
@@ -53,18 +64,15 @@ function extractVercelToolCalls(result: unknown): ToolCallDescriptor[] {
   if (!r) return [];
   const calls: ToolCallDescriptor[] = [];
 
-  const collectFrom = (items: unknown[], requireToolType: boolean) => {
+  const collectFrom = (items: unknown[], requireType: boolean) => {
     for (const raw of items) {
       const obj = asRecord(raw);
       if (!obj) continue;
-      if (requireToolType && obj.type !== "tool-call") continue;
+      if (requireType && obj.type !== "tool-call") continue;
       const name = String(obj.toolName ?? obj.name ?? "").trim();
-      if (name) {
-        calls.push({
-          name,
-          args: obj.input !== undefined ? obj.input : (obj.args ?? {}),
-        });
-      }
+      if (!name) continue;
+      const args = obj.input !== undefined ? obj.input : (obj.args ?? {});
+      calls.push({ name, args });
     }
   };
 
@@ -76,59 +84,53 @@ function extractVercelToolCalls(result: unknown): ToolCallDescriptor[] {
   return calls;
 }
 
-interface VercelPrepared {
-  prepared: PreparedGuardrailCall;
-  fallbackTarget: VercelLanguageModelLike | null;
-  promptStr: string;
-}
-
-function prepareVercelCall(
-  pulse: Brenducate,
-  agentId: string,
-  options: BrenducateVercelOptions,
-  breaker: CircuitBreaker,
-  model: VercelLanguageModelLike,
-  params: Record<string, unknown>
-): VercelPrepared {
-  const scope = Brenducate.getCurrentScope();
-  const tenantId = scope?.tenantId ?? options.tenantId ?? "default";
-  const requestedModel = model.modelId || "gpt-5";
-  const promptStr = extractVercelPrompt(params);
-
-  let base: PreparedGuardrailCall;
-  try {
-    base = evaluatePreCallGuardrails({
-      pulse,
-      scope,
-      tenantId,
-      requestedModel,
-      breaker,
-    });
-  } catch (err) {
-    if (err instanceof CircuitBreakerError) {
-      shipBlockedCall({ pulse, agentId, scope, err, model: requestedModel, promptStr });
-    }
-    throw err;
-  }
-
-  let fallbackTarget: VercelLanguageModelLike | null = null;
-  let executedModel = requestedModel;
-  let wasDegraded = false;
-
-  if (base.wasDegraded) {
-    fallbackTarget = options.resolveFallbackModel
-      ? (options.resolveFallbackModel(base.executedModel) ?? null)
-      : (options.fallbackModel ?? null);
-    if (fallbackTarget) {
-      executedModel = fallbackTarget.modelId || base.executedModel;
-      wasDegraded = executedModel.toLowerCase() !== requestedModel.toLowerCase();
-    }
-  }
+function createVercelStreamInspector(executedModel: string): StreamInspector {
+  let finalUsage: unknown = null;
+  let providerMeta: Record<string, unknown> | undefined = undefined;
+  const textChunks: string[] = [];
+  const streamToolCalls: ToolCallDescriptor[] = [];
+  const seenToolIds = new Set<string>();
+  const inputBlocks = new Map<string, { name: string; args: string }>();
 
   return {
-    prepared: { ...base, executedModel, wasDegraded },
-    fallbackTarget,
-    promptStr,
+    inspectChunk(obj) {
+      if (obj.type === "text-delta") {
+        const t = obj.textDelta ?? obj.delta;
+        if (typeof t === "string" && textChunks.length < 40) textChunks.push(t);
+      } else if (obj.type === "tool-call") {
+        const name = String(obj.toolName ?? obj.name ?? "").trim();
+        const id = String(obj.toolCallId ?? obj.id ?? "");
+        if (id) seenToolIds.add(id);
+        if (name) {
+          streamToolCalls.push({
+            name,
+            args: obj.input !== undefined ? obj.input : (obj.args ?? {}),
+          });
+        }
+      } else if (obj.type === "tool-input-start") {
+        const id = String(obj.id ?? obj.toolCallId ?? "");
+        const name = String(obj.toolName ?? obj.name ?? "").trim();
+        if (id && name) inputBlocks.set(id, { name, args: "" });
+      } else if (obj.type === "tool-input-delta") {
+        const blk = inputBlocks.get(String(obj.id ?? obj.toolCallId ?? ""));
+        if (blk && typeof obj.delta === "string") blk.args += obj.delta;
+      } else if (obj.type === "finish") {
+        if (obj.usage) finalUsage = obj.usage;
+        providerMeta = asRecord(obj.providerMetadata) ?? providerMeta;
+      }
+    },
+    finish(): CompletedCallData {
+      for (const [id, blk] of inputBlocks.entries()) {
+        if (!seenToolIds.has(id) && blk.name) {
+          streamToolCalls.push({ name: blk.name, args: blk.args });
+        }
+      }
+      return {
+        usage: extractVercelUsage(finalUsage, providerMeta, executedModel),
+        contentPreview: textChunks.join("").slice(0, 300),
+        toolCalls: streamToolCalls,
+      };
+    },
   };
 }
 
@@ -137,32 +139,32 @@ function prepareVercelCall(
  */
 export function brenducateMiddleware(options: BrenducateVercelOptions = {}) {
   const pulse = options.client ?? options.pulse ?? new Brenducate();
-  const agentId = options.agentId ?? "vercel-ai-agent";
-  const breaker = options.circuitBreaker ?? new CircuitBreaker();
+  const guardrail = pulse._createGuardrail({
+    agentId: options.agentId ?? "vercel-ai-agent",
+    providerLabel: "Vercel AI",
+    defaultTenant: options.tenantId,
+    breaker: options.circuitBreaker ?? new CircuitBreaker(),
+  });
 
-  const recordResult = (
-    vp: VercelPrepared,
-    startMs: number,
-    usageObj: unknown,
-    providerMetadata: Record<string, unknown> | undefined,
-    contentPreview: string,
-    toolCalls: ToolCallDescriptor[]
-  ) => {
-    completeCall({
-      pulse,
-      agentId,
-      providerLabel: "Vercel AI",
-      prepared: vp.prepared,
-      promptStr: vp.promptStr,
-      contentPreview,
-      usage: extractVercelUsage(usageObj, providerMetadata, vp.prepared.executedModel),
-      latencyMs: Math.max(0, Date.now() - startMs),
-      toolCalls,
-    });
+  /**
+   * Two-phase degradation confirmation: return `null` when no fallback model is
+   * configured so `CallGuardrail` does NOT prematurely mutate ExecutionState.
+   */
+  const resolveDegradedModel = (
+    targetModelId: string
+  ): ResolvedDegradation<VercelLanguageModelLike> | null => {
+    const fallbackTarget = options.resolveFallbackModel
+      ? (options.resolveFallbackModel(targetModelId) ?? null)
+      : (options.fallbackModel ?? null);
+    if (!fallbackTarget) return null;
+    return {
+      executedModel: fallbackTarget.modelId || targetModelId,
+      state: fallbackTarget,
+    };
   };
 
   return {
-    wrapGenerate: async ({
+    wrapGenerate: ({
       doGenerate,
       params,
       model,
@@ -170,42 +172,37 @@ export function brenducateMiddleware(options: BrenducateVercelOptions = {}) {
       doGenerate: () => Promise<Record<string, any>>;
       params: Record<string, unknown>;
       model: VercelLanguageModelLike;
-    }) => {
-      let vp: VercelPrepared;
-      try {
-        vp = prepareVercelCall(pulse, agentId, options, breaker, model, params ?? {});
-      } catch (err) {
-        if (err instanceof CircuitBreakerError) throw err;
-        return doGenerate();
-      }
+    }) =>
+      guardrail.executeAsync<Record<string, any>, VercelLanguageModelLike>({
+        rawParams: { ...(params ?? {}), model: model.modelId || "gpt-5" },
+        defaultModel: model.modelId || "gpt-5",
+        extractPrompt: extractVercelPrompt,
+        resolveDegradedModel,
+        invoke(ctx) {
+          return ctx.degradeState ? ctx.degradeState.doGenerate(params) : doGenerate();
+        },
+        invokeRaw: doGenerate,
+        handleResponse(result, ctx, complete) {
+          const textPreview =
+            typeof result?.text === "string"
+              ? result.text
+              : Array.isArray(result?.content)
+                ? result.content.map((c: Record<string, unknown>) => String(c?.text ?? "")).join(" ")
+                : "";
+          complete({
+            usage: extractVercelUsage(
+              result?.usage,
+              asRecord(result?.providerMetadata),
+              ctx.executedModel
+            ),
+            contentPreview: textPreview,
+            toolCalls: extractVercelToolCalls(result),
+          });
+          return result;
+        },
+      }),
 
-      const startMs = Date.now();
-      const result = vp.fallbackTarget
-        ? await vp.fallbackTarget.doGenerate(params)
-        : await doGenerate();
-
-      try {
-        const textPreview =
-          typeof result?.text === "string"
-            ? result.text
-            : Array.isArray(result?.content)
-              ? result.content.map((c: Record<string, unknown>) => String(c?.text ?? "")).join(" ")
-              : "";
-        recordResult(
-          vp,
-          startMs,
-          result?.usage,
-          asRecord(result?.providerMetadata),
-          textPreview,
-          extractVercelToolCalls(result)
-        );
-      } catch (err) {
-        if (err instanceof CircuitBreakerError) throw err;
-      }
-      return result;
-    },
-
-    wrapStream: async ({
+    wrapStream: ({
       doStream,
       params,
       model,
@@ -213,86 +210,31 @@ export function brenducateMiddleware(options: BrenducateVercelOptions = {}) {
       doStream: () => Promise<Record<string, any>>;
       params: Record<string, unknown>;
       model: VercelLanguageModelLike;
-    }) => {
-      let vp: VercelPrepared;
-      try {
-        vp = prepareVercelCall(pulse, agentId, options, breaker, model, params ?? {});
-      } catch (err) {
-        if (err instanceof CircuitBreakerError) throw err;
-        return doStream();
-      }
-
-      const startMs = Date.now();
-      const result = vp.fallbackTarget
-        ? await vp.fallbackTarget.doStream(params)
-        : await doStream();
-
-      const rawStream = result?.stream as ReadableStream<Record<string, unknown>> | undefined;
-      if (!rawStream || typeof rawStream.pipeThrough !== "function") {
-        return result;
-      }
-
-      let finalUsage: unknown = null;
-      let providerMeta: Record<string, unknown> | undefined = undefined;
-      const textChunks: string[] = [];
-      const streamToolCalls: ToolCallDescriptor[] = [];
-      const seenToolIds = new Set<string>();
-      const inputBlocks = new Map<string, { name: string; args: string }>();
-
-      const transform = new TransformStream<Record<string, unknown>, Record<string, unknown>>({
-        transform(chunk, controller) {
-          const obj = asRecord(chunk);
-          if (obj) {
-            if (obj.type === "text-delta") {
-              const t = obj.textDelta ?? obj.delta;
-              if (typeof t === "string" && textChunks.length < 40) textChunks.push(t);
-            } else if (obj.type === "tool-call") {
-              const name = String(obj.toolName ?? obj.name ?? "").trim();
-              const id = String(obj.toolCallId ?? obj.id ?? "");
-              if (id) seenToolIds.add(id);
-              if (name) {
-                streamToolCalls.push({
-                  name,
-                  args: obj.input !== undefined ? obj.input : (obj.args ?? {}),
-                });
-              }
-            } else if (obj.type === "tool-input-start") {
-              const id = String(obj.id ?? obj.toolCallId ?? "");
-              const name = String(obj.toolName ?? obj.name ?? "").trim();
-              if (id && name) inputBlocks.set(id, { name, args: "" });
-            } else if (obj.type === "tool-input-delta") {
-              const blk = inputBlocks.get(String(obj.id ?? obj.toolCallId ?? ""));
-              if (blk && typeof obj.delta === "string") blk.args += obj.delta;
-            } else if (obj.type === "finish") {
-              if (obj.usage) finalUsage = obj.usage;
-              providerMeta = asRecord(obj.providerMetadata) ?? providerMeta;
-            }
-          }
-          controller.enqueue(chunk);
+    }) =>
+      guardrail.executeAsync<Record<string, any>, VercelLanguageModelLike>({
+        rawParams: { ...(params ?? {}), model: model.modelId || "gpt-5" },
+        defaultModel: model.modelId || "gpt-5",
+        extractPrompt: extractVercelPrompt,
+        resolveDegradedModel,
+        invoke(ctx) {
+          return ctx.degradeState ? ctx.degradeState.doStream(params) : doStream();
         },
-        flush() {
-          for (const [id, blk] of inputBlocks.entries()) {
-            if (!seenToolIds.has(id) && blk.name) {
-              streamToolCalls.push({ name: blk.name, args: blk.args });
-            }
+        invokeRaw: doStream,
+        handleResponse(result, ctx, complete) {
+          const rawStream = result?.stream as ReadableStream<Record<string, unknown>> | undefined;
+          if (!rawStream || typeof rawStream.pipeThrough !== "function") {
+            return result;
           }
-          try {
-            recordResult(
-              vp,
-              startMs,
-              finalUsage,
-              providerMeta,
-              textChunks.join("").slice(0, 300),
-              streamToolCalls
-            );
-          } catch (err) {
-            if (err instanceof CircuitBreakerError) throw err;
-          }
+          return {
+            ...result,
+            stream: guardrail.wrapReadableStream(
+              rawStream,
+              createVercelStreamInspector(ctx.executedModel),
+              complete
+            ),
+          };
         },
-      });
-
-      return { ...result, stream: rawStream.pipeThrough(transform) };
-    },
+      }),
   };
 }
 

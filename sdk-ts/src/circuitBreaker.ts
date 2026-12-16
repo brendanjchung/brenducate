@@ -125,6 +125,12 @@ export class CircuitBreaker {
   }
 }
 
+export interface DegradationPlan {
+  targetModel: string;
+  source: "sticky" | "run_soft_cap" | "tenant_soft_cap";
+  reason: string;
+}
+
 export interface RecordHopInput {
   breaker: CircuitBreaker;
   inputTokens?: number;
@@ -202,24 +208,125 @@ export class ExecutionState {
     });
   }
 
+  /**
+   * Enforce pre-call per-run hard limits before dispatching an LLM request.
+   */
+  assertCanContinue(breaker: CircuitBreaker, tenantId = "default"): void {
+    if (this.hops >= breaker.maxHops) {
+      throw new CircuitBreakerError({
+        reason: `Maximum hop limit reached (${this.hops}/${breaker.maxHops})`,
+        hops: this.hops,
+        costUsd: this.costUsd,
+        tokens: this.totalTokens,
+        tenantId,
+      });
+    }
+    if (this.costUsd >= breaker.maxCostUsd) {
+      throw new CircuitBreakerError({
+        reason: `Single-run hard cap reached ($${this.costUsd.toFixed(4)} / $${breaker.maxCostUsd.toFixed(2)})`,
+        hops: this.hops,
+        costUsd: this.costUsd,
+        tokens: this.totalTokens,
+        tenantId,
+      });
+    }
+  }
+
+  /**
+   * Pure read-only degradation planner. Returns the target model and source
+   * without mutating ExecutionState until the adapter confirms the switch.
+   */
+  planDegradation(
+    requestedModel: string,
+    breaker: CircuitBreaker,
+    tenantDecision?: { action: string; targetModel?: string | null; reason?: string | null }
+  ): DegradationPlan | null {
+    const reqLower = requestedModel.toLowerCase();
+
+    if (this.degradedModel) {
+      if (this.degradedModel.toLowerCase() !== reqLower) {
+        return {
+          targetModel: this.degradedModel,
+          source: "sticky",
+          reason: "Run-level sticky Smart Degradation active.",
+        };
+      }
+      return null;
+    }
+
+    if (
+      breaker.degradeAfterCostUsd !== null &&
+      this.costUsd >= breaker.degradeAfterCostUsd
+    ) {
+      const fallback = resolveStepDownModel(requestedModel, breaker.fallbackMap);
+      if (fallback && fallback.toLowerCase() !== reqLower) {
+        return {
+          targetModel: fallback,
+          source: "run_soft_cap",
+          reason: `Run cost $${this.costUsd.toFixed(4)} reached soft cap $${breaker.degradeAfterCostUsd.toFixed(2)}. Stepping down ${requestedModel} -> ${fallback} for remaining turns.`,
+        };
+      }
+    }
+
+    if (tenantDecision?.action === "degrade" && tenantDecision.targetModel) {
+      if (tenantDecision.targetModel.toLowerCase() !== reqLower) {
+        return {
+          targetModel: tenantDecision.targetModel,
+          source: "tenant_soft_cap",
+          reason:
+            tenantDecision.reason ??
+            `Stepping down ${requestedModel} -> ${tenantDecision.targetModel}`,
+        };
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Commit sticky Smart Degradation onto this run once the provider adapter
+   * confirms it will actually execute `executedModel`.
+   */
+  commitDegradation(
+    requestedModel: string,
+    executedModel: string,
+    plan: DegradationPlan
+  ): boolean {
+    if (!executedModel || executedModel.toLowerCase() === requestedModel.toLowerCase()) {
+      return false;
+    }
+    this.degradedModel = executedModel;
+    this.wasDegraded = true;
+    if (plan.source === "run_soft_cap") {
+      this.addStep("degrade", "Smart Degradation Activated", plan.reason);
+    } else if (plan.source === "tenant_soft_cap") {
+      this.addStep("degrade", "Tenant Soft Cap Degradation", plan.reason);
+    }
+    return true;
+  }
+
+  /**
+   * Record original/executed model lineage for a hop inside an aggregated run.
+   */
+  recordModelLineage(
+    requestedModel: string,
+    executedModel: string,
+    wasDegraded: boolean
+  ): void {
+    if (!this.originalModel) this.originalModel = requestedModel;
+    this.executedModel = executedModel;
+    if (wasDegraded) this.wasDegraded = true;
+  }
+
   maybeActivateDegradation(
     requestedModel: string,
     breaker: CircuitBreaker
   ): string | null {
     if (this.degradedModel) return this.degradedModel;
-    if (breaker.degradeAfterCostUsd === null) return null;
-    if (this.costUsd >= breaker.degradeAfterCostUsd) {
-      const fallback = resolveStepDownModel(requestedModel, breaker.fallbackMap);
-      if (fallback && fallback.toLowerCase() !== requestedModel.toLowerCase()) {
-        this.degradedModel = fallback;
-        this.wasDegraded = true;
-        this.addStep(
-          "degrade",
-          "Smart Degradation Activated",
-          `Run cost $${this.costUsd.toFixed(4)} reached soft cap $${breaker.degradeAfterCostUsd.toFixed(2)}. Stepping down ${requestedModel} -> ${fallback} for remaining turns.`
-        );
-        return fallback;
-      }
+    const plan = this.planDegradation(requestedModel, breaker);
+    if (plan && plan.source === "run_soft_cap") {
+      this.commitDegradation(requestedModel, plan.targetModel, plan);
+      return plan.targetModel;
     }
     return null;
   }

@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional, Tuple
 
 from .circuit_breaker import CircuitBreaker, CircuitBreakerException, ExecutionState
 from .client import BrenducateClient
+from .guardrail import CallGuardrail, GuardrailHost
 from .pricing import calculate_token_cost
 
 
@@ -193,6 +194,30 @@ class Brenducate:
             base_url=self.base_url,
             enable_background_sync=(False if self.offline else enable_background_sync),
             register_atexit=(False if self.offline else register_atexit),
+        )
+
+    def _create_guardrail(
+        self,
+        *,
+        agent_id: str,
+        provider_label: str,
+        default_tenant: Optional[str],
+        breaker: CircuitBreaker,
+    ) -> CallGuardrail:
+        """Internal factory binding a deep CallGuardrail module to this Brenducate instance."""
+        host = GuardrailHost(
+            get_policy_store=lambda: self._client.policy_store,
+            get_current_scope=Brenducate.get_current_scope,
+            is_capturing_prompts=lambda: self.capture_prompts,
+            redact_text=self.redact_text,
+            ship_trace=self._ship_trace,
+        )
+        return CallGuardrail(
+            host=host,
+            agent_id=agent_id,
+            provider_label=provider_label,
+            default_tenant=default_tenant,
+            breaker=breaker,
         )
 
     def redact_text(

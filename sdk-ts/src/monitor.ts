@@ -16,7 +16,11 @@ import {
 } from "./circuitBreaker.js";
 import { BrenducateClient, FetchLike, IngestTracePayload } from "./client.js";
 import { createContextStore } from "./context.js";
-import { evaluatePreCallGuardrails } from "./guardrail.js";
+import {
+  CallGuardrail,
+  CallGuardrailConfig,
+  GuardrailHost,
+} from "./guardrail.js";
 import { calculateCost } from "./pricing.js";
 
 export interface TraceContext {
@@ -291,6 +295,18 @@ export class Brenducate {
     }
   }
 
+  /** @internal Bind a deep CallGuardrail module to this Brenducate instance. */
+  _createGuardrail(config: CallGuardrailConfig): CallGuardrail {
+    const host: GuardrailHost = {
+      getPolicyStore: () => this._client.policyStore,
+      getCurrentScope: () => Brenducate.getCurrentScope(),
+      isCapturingPrompts: () => this.capturePrompts,
+      redactText: (text, placeholder) => this.redactText(text, placeholder),
+      shipTrace: (params) => this._shipTrace(params),
+    };
+    return new CallGuardrail(host, config);
+  }
+
   /**
    * Sub-millisecond pre-call helper for dynamic model selection (great with Vercel AI SDK).
    * Throws `TenantBudgetExceededError` if the tenant is blocked or over daily hard cap.
@@ -299,21 +315,11 @@ export class Brenducate {
     requestedModel: string,
     options: { tenantId?: string; circuitBreaker?: CircuitBreaker } = {}
   ): ResolvedModelResult {
-    const scope = Brenducate.getCurrentScope();
-    const tenantId = options.tenantId ?? scope?.tenantId ?? "default";
-    const prepared = evaluatePreCallGuardrails({
-      pulse: this,
-      scope,
-      tenantId,
-      requestedModel,
-      breaker: options.circuitBreaker,
-    });
-    return {
-      action: prepared.wasDegraded ? "degrade" : "allow",
-      model: prepared.executedModel,
-      wasDegraded: prepared.wasDegraded,
-      reason: prepared.reason,
-    };
+    return this._createGuardrail({
+      agentId: "resolve-model",
+      providerLabel: "Model Resolver",
+      breaker: options.circuitBreaker ?? new CircuitBreaker(),
+    }).resolveModel(requestedModel, options);
   }
 
   async syncPoliciesNow(timeoutMs = 2_000): Promise<boolean> {

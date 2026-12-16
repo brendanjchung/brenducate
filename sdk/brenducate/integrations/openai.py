@@ -1,31 +1,28 @@
 """
-Brenducate SDK — OpenAI Sync & Async Client Auto-Instrumentation
+Brenducate SDK — OpenAI Sync & Async Provider Adapter
 
-Supports `OpenAI` and `AsyncOpenAI` across:
+Pure protocol translator over `CallGuardrail` for `OpenAI` and `AsyncOpenAI`:
   - `client.chat.completions.create(...)` (non-streaming & streaming)
   - `client.responses.create(...)` (non-streaming & streaming)
 """
 
 import functools
-import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..circuit_breaker import CircuitBreaker, CircuitBreakerException
-from ..monitor import Brenducate
-from ..pricing import extract_openai_usage
-from ._guardrail import (
-    PreparedCall,
-    complete_call,
-    evaluate_pre_call_guardrails,
+from ..circuit_breaker import CircuitBreaker
+from ..guardrail import (
+    CompletedCallData,
     extract_messages_prompt,
     get_field,
     is_async_client,
     is_wrapped,
     mark_wrapped,
 )
+from ..monitor import Brenducate
+from ..pricing import extract_openai_usage
 
 
-def _extract_openai_prompt(args: tuple, kwargs: Dict[str, Any]) -> str:
+def _extract_openai_prompt(kwargs: Dict[str, Any]) -> str:
     from_msgs = extract_messages_prompt(kwargs.get("messages"))
     if from_msgs:
         return from_msgs
@@ -83,30 +80,17 @@ def _extract_openai_tool_calls(response: Any) -> List[Tuple[str, Any]]:
     return calls
 
 
-class _OpenAIStreamBase:
-    """Shared chunk-inspection, tool-call accumulation, and idempotent finalization."""
+class _OpenAIStreamCollector:
+    """Pure OpenAI chunk/event parser for CallGuardrail streams."""
 
-    def __init__(
-        self,
-        stream: Any,
-        pulse: Brenducate,
-        agent_id: str,
-        prepared: PreparedCall,
-        start_time: float,
-    ) -> None:
-        self._stream = stream
-        self._pulse = pulse
-        self._agent_id = agent_id
-        self._prepared = prepared
-        self._start_time = start_time
+    def __init__(self) -> None:
         self._usage: Any = None
         self._text: List[str] = []
         self._delta_tool_calls: Dict[int, Dict[str, str]] = {}
         self._resp_tool_calls: List[Tuple[str, Any]] = []
         self._item_done_tool_calls: List[Tuple[str, Any]] = []
-        self._finalized = False
 
-    def _inspect_chunk(self, chunk: Any) -> None:
+    def inspect(self, chunk: Any) -> None:
         u = get_field(chunk, "usage")
         if u is not None:
             self._usage = u
@@ -154,199 +138,80 @@ class _OpenAIStreamBase:
             if isinstance(delta_txt, str) and sum(len(x) for x in self._text) < 300:
                 self._text.append(delta_txt)
 
-    def _collect_tool_calls(self) -> List[Tuple[str, Any]]:
+    def finish(self) -> CompletedCallData:
         if self._delta_tool_calls:
-            return [
+            tool_calls: List[Tuple[str, Any]] = [
                 (self._delta_tool_calls[idx]["name"], self._delta_tool_calls[idx]["args"])
                 for idx in sorted(self._delta_tool_calls.keys())
                 if self._delta_tool_calls[idx].get("name")
             ]
-        return list(self._resp_tool_calls or self._item_done_tool_calls)
-
-    def _finalize(self) -> None:
-        if self._finalized:
-            return
-        self._finalized = True
-        latency_ms = int((time.monotonic() - self._start_time) * 1000)
-        try:
-            complete_call(
-                pulse=self._pulse,
-                agent_id=self._agent_id,
-                provider_label="OpenAI",
-                prepared=self._prepared,
-                usage=extract_openai_usage(self._usage),
-                content_preview="".join(self._text),
-                latency_ms=latency_ms,
-                tool_calls=self._collect_tool_calls(),
-            )
-        except CircuitBreakerException:
-            raise
-        except Exception:
-            pass
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._stream, name)
+        else:
+            tool_calls = list(self._resp_tool_calls or self._item_done_tool_calls)
+        return CompletedCallData(
+            usage=extract_openai_usage(self._usage),
+            content_preview="".join(self._text),
+            tool_calls=tool_calls,
+        )
 
 
-class _SyncOpenAIStream(_OpenAIStreamBase):
-    def __init__(self, stream: Any, pulse: Brenducate, agent_id: str, prepared: PreparedCall, start_time: float) -> None:
-        super().__init__(stream, pulse, agent_id, prepared, start_time)
-        self._iter = iter(stream)
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        try:
-            chunk = next(self._iter)
-            try:
-                self._inspect_chunk(chunk)
-            except Exception:
-                pass
-            return chunk
-        except StopIteration:
-            self._finalize()
-            raise
-
-    def __enter__(self):
-        if hasattr(self._stream, "__enter__"):
-            self._stream.__enter__()
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        try:
-            if hasattr(self._stream, "__exit__"):
-                self._stream.__exit__(exc_type, exc_val, exc_tb)
-        finally:
-            self._finalize()
-        return False
-
-    def close(self):
-        try:
-            if hasattr(self._stream, "close"):
-                self._stream.close()
-        finally:
-            self._finalize()
-
-
-class _AsyncOpenAIStream(_OpenAIStreamBase):
-    def __init__(self, stream: Any, pulse: Brenducate, agent_id: str, prepared: PreparedCall, start_time: float) -> None:
-        super().__init__(stream, pulse, agent_id, prepared, start_time)
-        self._aiter = stream.__aiter__()
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        try:
-            chunk = await self._aiter.__anext__()
-            try:
-                self._inspect_chunk(chunk)
-            except Exception:
-                pass
-            return chunk
-        except StopAsyncIteration:
-            self._finalize()
-            raise
-
-    async def __aenter__(self):
-        if hasattr(self._stream, "__aenter__"):
-            await self._stream.__aenter__()
-        return self
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        try:
-            if hasattr(self._stream, "__aexit__"):
-                await self._stream.__aexit__(exc_type, exc_val, exc_tb)
-        finally:
-            self._finalize()
-        return False
-
-    async def aclose(self):
-        try:
-            if hasattr(self._stream, "aclose"):
-                await self._stream.aclose()
-        finally:
-            self._finalize()
+def _extract_non_stream_data(response: Any) -> CompletedCallData:
+    return CompletedCallData(
+        usage=extract_openai_usage(get_field(response, "usage")),
+        content_preview=_extract_response_preview(response),
+        tool_calls=_extract_openai_tool_calls(response),
+    )
 
 
 def _patch_openai_endpoint(
     client: Any,
     resource: Any,
-    pulse: Brenducate,
-    agent_id: str,
-    default_tenant: Optional[str],
-    breaker: CircuitBreaker,
+    guardrail: Any,
     inject_stream_usage: bool,
 ) -> None:
     orig_create = getattr(resource, "create", None)
     if orig_create is None:
         return
 
-    def prepare(args: tuple, kwargs: Dict[str, Any]) -> PreparedCall:
-        prep = evaluate_pre_call_guardrails(
-            pulse=pulse,
-            breaker=breaker,
-            default_tenant=default_tenant,
-            raw_kwargs=kwargs,
-            default_model="gpt-4o",
-            prompt_str=_extract_openai_prompt(args, kwargs),
-        )
-        if inject_stream_usage and prep.call_kwargs.get("stream"):
-            stream_opts = dict(prep.call_kwargs.get("stream_options") or {})
+    def prepare_kwargs(ctx: Any) -> None:
+        if inject_stream_usage and ctx.call_kwargs.get("stream"):
+            stream_opts = dict(ctx.call_kwargs.get("stream_options") or {})
             stream_opts["include_usage"] = True
-            prep.call_kwargs["stream_options"] = stream_opts
-        return prep
-
-    def record_non_stream(prep: PreparedCall, response: Any, start_time: float) -> None:
-        try:
-            complete_call(
-                pulse=pulse,
-                agent_id=agent_id,
-                provider_label="OpenAI",
-                prepared=prep,
-                usage=extract_openai_usage(get_field(response, "usage")),
-                content_preview=_extract_response_preview(response),
-                latency_ms=int((time.monotonic() - start_time) * 1000),
-                tool_calls=_extract_openai_tool_calls(response),
-            )
-        except CircuitBreakerException:
-            raise
-        except Exception:
-            pass
+            ctx.call_kwargs["stream_options"] = stream_opts
 
     if is_async_client(client, orig_create):
         @functools.wraps(orig_create)
         async def wrapped_async(*args, **kwargs):
-            start_time = time.monotonic()
-            try:
-                prep = prepare(args, kwargs)
-            except CircuitBreakerException:
-                raise
-            except Exception:
-                return await orig_create(*args, **kwargs)
-            response = await orig_create(*args, **prep.call_kwargs)
-            if prep.call_kwargs.get("stream"):
-                return _AsyncOpenAIStream(response, pulse, agent_id, prep, start_time)
-            record_non_stream(prep, response, start_time)
-            return response
+            return await guardrail.execute_async(
+                raw_kwargs=kwargs,
+                default_model="gpt-4o",
+                extract_prompt=_extract_openai_prompt,
+                prepare_kwargs=prepare_kwargs,
+                invoke=lambda ctx: orig_create(*args, **ctx.call_kwargs),
+                invoke_raw=lambda: orig_create(*args, **kwargs),
+                handle_response=lambda resp, ctx, complete: (
+                    guardrail.wrap_async_stream(resp, _OpenAIStreamCollector(), complete)
+                    if ctx.call_kwargs.get("stream")
+                    else (complete(_extract_non_stream_data(resp)), resp)[1]
+                ),
+            )
 
         resource.create = wrapped_async
     else:
         @functools.wraps(orig_create)
         def wrapped_sync(*args, **kwargs):
-            start_time = time.monotonic()
-            try:
-                prep = prepare(args, kwargs)
-            except CircuitBreakerException:
-                raise
-            except Exception:
-                return orig_create(*args, **kwargs)
-            response = orig_create(*args, **prep.call_kwargs)
-            if prep.call_kwargs.get("stream"):
-                return _SyncOpenAIStream(response, pulse, agent_id, prep, start_time)
-            record_non_stream(prep, response, start_time)
-            return response
+            return guardrail.execute_sync(
+                raw_kwargs=kwargs,
+                default_model="gpt-4o",
+                extract_prompt=_extract_openai_prompt,
+                prepare_kwargs=prepare_kwargs,
+                invoke=lambda ctx: orig_create(*args, **ctx.call_kwargs),
+                invoke_raw=lambda: orig_create(*args, **kwargs),
+                handle_response=lambda resp, ctx, complete: (
+                    guardrail.wrap_sync_stream(resp, _OpenAIStreamCollector(), complete)
+                    if ctx.call_kwargs.get("stream")
+                    else (complete(_extract_non_stream_data(resp)), resp)[1]
+                ),
+            )
 
         resource.create = wrapped_sync
 
@@ -366,16 +231,17 @@ def wrap_openai(
     if is_wrapped(client):
         return client
     monitor = brenducate or pulse or Brenducate()
-    breaker = circuit_breaker or CircuitBreaker()
+    guardrail = monitor._create_guardrail(
+        agent_id=agent_id,
+        provider_label="OpenAI",
+        default_tenant=tenant_id,
+        breaker=circuit_breaker or CircuitBreaker(),
+    )
 
     if hasattr(client, "chat") and hasattr(client.chat, "completions"):
-        _patch_openai_endpoint(
-            client, client.chat.completions, monitor, agent_id, tenant_id, breaker, inject_stream_usage=True
-        )
+        _patch_openai_endpoint(client, client.chat.completions, guardrail, inject_stream_usage=True)
     if hasattr(client, "responses"):
-        _patch_openai_endpoint(
-            client, client.responses, monitor, agent_id, tenant_id, breaker, inject_stream_usage=False
-        )
+        _patch_openai_endpoint(client, client.responses, guardrail, inject_stream_usage=False)
 
     mark_wrapped(client)
     return client

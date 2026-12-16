@@ -241,9 +241,11 @@ def resolve_step_down_model(
 
     if custom_map:
         if model_name in custom_map:
-            return custom_map[model_name]
+            target = custom_map[model_name]
+            return target if target and target.lower() != clean else None
         if clean in custom_map:
-            return custom_map[clean]
+            target = custom_map[clean]
+            return target if target and target.lower() != clean else None
         for key in sorted(custom_map.keys(), key=len, reverse=True):
             if key.lower() in clean:
                 target = custom_map[key]
@@ -356,7 +358,7 @@ def calculate_degradation_savings(
     usage: TokenUsage,
 ) -> float:
     """Estimate USD saved by executing on the stepped-down same-family model."""
-    if not original_model or not executed_model or original_model == executed_model:
+    if not original_model or not executed_model or original_model.lower() == executed_model.lower():
         return 0.0
     baseline = calculate_cost(original_model, usage)
     actual = calculate_cost(executed_model, usage)

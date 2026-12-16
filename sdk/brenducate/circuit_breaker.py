@@ -112,6 +112,15 @@ class CircuitBreaker:
 
 
 @dataclass
+class DegradationPlan:
+    """Read-only degradation plan awaiting provider adapter confirmation."""
+
+    target_model: str
+    source: str  # "sticky" | "run_soft_cap" | "tenant_soft_cap"
+    reason: str
+
+
+@dataclass
 class ExecutionState:
     """Mutable runtime state tracked across steps of a single monitored agent run."""
 
@@ -156,6 +165,116 @@ class ExecutionState:
             }
         )
 
+    def assert_can_continue(
+        self,
+        breaker: CircuitBreaker,
+        tenant_id: str = "default",
+    ) -> None:
+        """Enforce pre-call per-run hard limits before dispatching an LLM request."""
+        if self.hops >= breaker.max_hops:
+            raise CircuitBreakerException(
+                reason=f"Maximum hop limit reached ({self.hops}/{breaker.max_hops})",
+                hops=self.hops,
+                cost_usd=self.cost_usd,
+                tokens=self.total_tokens,
+                tenant_id=tenant_id,
+            )
+        if self.cost_usd >= breaker.max_cost_usd:
+            raise CircuitBreakerException(
+                reason=(
+                    f"Single-run hard cap reached (${self.cost_usd:.4f} / "
+                    f"${breaker.max_cost_usd:.2f})"
+                ),
+                hops=self.hops,
+                cost_usd=self.cost_usd,
+                tokens=self.total_tokens,
+                tenant_id=tenant_id,
+            )
+
+    def plan_degradation(
+        self,
+        requested_model: str,
+        breaker: CircuitBreaker,
+        tenant_action: Optional[str] = None,
+        tenant_target_model: Optional[str] = None,
+        tenant_reason: Optional[str] = None,
+    ) -> Optional[DegradationPlan]:
+        """Pure read-only degradation planner; mutates nothing until committed."""
+        req_lower = (requested_model or "").lower()
+
+        if self.degraded_model:
+            if self.degraded_model.lower() != req_lower:
+                return DegradationPlan(
+                    target_model=self.degraded_model,
+                    source="sticky",
+                    reason="Run-level sticky Smart Degradation active.",
+                )
+            return None
+
+        if (
+            breaker.degrade_after_cost_usd is not None
+            and self.cost_usd >= breaker.degrade_after_cost_usd
+        ):
+            fallback = resolve_step_down_model(requested_model, breaker.fallback_map)
+            if fallback and fallback.lower() != req_lower:
+                return DegradationPlan(
+                    target_model=fallback,
+                    source="run_soft_cap",
+                    reason=(
+                        f"Run cost ${self.cost_usd:.4f} reached soft cap "
+                        f"${breaker.degrade_after_cost_usd:.2f}. Stepping down "
+                        f"{requested_model} -> {fallback} for remaining turns."
+                    ),
+                )
+
+        if tenant_action == "degrade" and tenant_target_model:
+            if tenant_target_model.lower() != req_lower:
+                return DegradationPlan(
+                    target_model=tenant_target_model,
+                    source="tenant_soft_cap",
+                    reason=tenant_reason or f"Stepping down {requested_model} -> {tenant_target_model}",
+                )
+
+        return None
+
+    def commit_degradation(
+        self,
+        requested_model: str,
+        executed_model: str,
+        plan: DegradationPlan,
+    ) -> bool:
+        """Commit sticky Smart Degradation once the adapter confirms the model switch."""
+        if not executed_model or executed_model.lower() == (requested_model or "").lower():
+            return False
+        self.degraded_model = executed_model
+        self.was_degraded = True
+        if plan.source == "run_soft_cap":
+            self.add_step(
+                step_type="degrade",
+                title="Smart Degradation Activated",
+                content=plan.reason,
+            )
+        elif plan.source == "tenant_soft_cap":
+            self.add_step(
+                step_type="degrade",
+                title="Tenant Soft Cap Degradation",
+                content=plan.reason,
+            )
+        return True
+
+    def record_model_lineage(
+        self,
+        requested_model: str,
+        executed_model: str,
+        was_degraded: bool,
+    ) -> None:
+        """Record original/executed model lineage onto an aggregated run."""
+        if not self.original_model:
+            self.original_model = requested_model
+        self.executed_model = executed_model
+        if was_degraded:
+            self.was_degraded = True
+
     def maybe_activate_degradation(
         self,
         requested_model: str,
@@ -167,23 +286,10 @@ class ExecutionState:
         """
         if self.degraded_model:
             return self.degraded_model
-        if breaker.degrade_after_cost_usd is None:
-            return None
-        if self.cost_usd >= breaker.degrade_after_cost_usd:
-            fallback = resolve_step_down_model(requested_model, breaker.fallback_map)
-            if fallback and fallback.lower() != requested_model.lower():
-                self.degraded_model = fallback
-                self.was_degraded = True
-                self.add_step(
-                    step_type="degrade",
-                    title="Smart Degradation Activated",
-                    content=(
-                        f"Run cost ${self.cost_usd:.4f} reached soft cap "
-                        f"${breaker.degrade_after_cost_usd:.2f}. Stepping down "
-                        f"{requested_model} -> {fallback} for remaining turns."
-                    ),
-                )
-                return fallback
+        plan = self.plan_degradation(requested_model, breaker)
+        if plan and plan.source == "run_soft_cap":
+            self.commit_degradation(requested_model, plan.target_model, plan)
+            return plan.target_model
         return None
 
     def record_hop(

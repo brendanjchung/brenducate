@@ -1,28 +1,25 @@
 """
-Brenducate SDK — Anthropic Sync & Async Client Auto-Instrumentation
+Brenducate SDK — Anthropic Sync & Async Provider Adapter
 
-Supports `Anthropic` and `AsyncAnthropic` across:
+Pure protocol translator over `CallGuardrail` for `Anthropic` and `AsyncAnthropic`:
   - `client.messages.create(...)` (non-streaming & `stream=True`)
   - `client.messages.stream(...)` context manager (`with` / `async with`)
 """
 
 import functools
-import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..circuit_breaker import CircuitBreaker, CircuitBreakerException
-from ..monitor import Brenducate
-from ..pricing import extract_anthropic_usage
-from ._guardrail import (
-    PreparedCall,
-    complete_call,
-    evaluate_pre_call_guardrails,
+from ..circuit_breaker import CircuitBreaker
+from ..guardrail import (
+    CompletedCallData,
     extract_messages_prompt,
     get_field,
     is_async_client,
     is_wrapped,
     mark_wrapped,
 )
+from ..monitor import Brenducate
+from ..pricing import extract_anthropic_usage
 
 _DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514"
 
@@ -49,24 +46,18 @@ def _extract_anthropic_tool_calls(response: Any) -> List[Tuple[str, Any]]:
     return calls
 
 
-class _AnthropicStreamBase:
-    """Shared SSE event accumulation, snapshot fallback, and idempotent finalization."""
+def _extract_non_stream_data(response: Any) -> CompletedCallData:
+    return CompletedCallData(
+        usage=extract_anthropic_usage(get_field(response, "usage")),
+        content_preview=_extract_anthropic_preview(response),
+        tool_calls=_extract_anthropic_tool_calls(response),
+    )
 
-    def __init__(
-        self,
-        target: Any,
-        pulse: Brenducate,
-        agent_id: str,
-        prepared: PreparedCall,
-        start_time: float,
-        is_manager: bool = False,
-    ) -> None:
-        self._target = target
-        self._stream = None if is_manager else target
-        self._pulse = pulse
-        self._agent_id = agent_id
-        self._prepared = prepared
-        self._start_time = start_time
+
+class _AnthropicStreamCollector:
+    """Pure Anthropic SSE event and message-snapshot parser for CallGuardrail streams."""
+
+    def __init__(self) -> None:
         self._usage_acc = {
             "input_tokens": 0,
             "cache_read_input_tokens": 0,
@@ -76,7 +67,6 @@ class _AnthropicStreamBase:
         self._text: List[str] = []
         self._tool_blocks: Dict[int, Dict[str, Any]] = {}
         self._snapshot_tool_calls: List[Tuple[str, Any]] = []
-        self._finalized = False
 
     def _merge_usage(self, usage_obj: Any) -> None:
         if usage_obj is None:
@@ -91,7 +81,7 @@ class _AnthropicStreamBase:
         )
         self._usage_acc["output_tokens"] = max(self._usage_acc["output_tokens"], parsed.output_tokens)
 
-    def _inspect_event(self, event: Any) -> None:
+    def inspect(self, event: Any) -> None:
         etype = get_field(event, "type")
         if etype == "message_start":
             msg = get_field(event, "message")
@@ -123,8 +113,8 @@ class _AnthropicStreamBase:
                     if idx in self._tool_blocks:
                         self._tool_blocks[idx]["partial_json"] += partial
 
-    def _snapshot_from_stream(self) -> None:
-        snap = getattr(self._stream, "current_message_snapshot", None) if self._stream else None
+    def on_exit(self, stream: Any) -> None:
+        snap = getattr(stream, "current_message_snapshot", None)
         if snap is None:
             return
         self._merge_usage(get_field(snap, "usage"))
@@ -135,9 +125,9 @@ class _AnthropicStreamBase:
         if not self._tool_blocks and not self._snapshot_tool_calls:
             self._snapshot_tool_calls = _extract_anthropic_tool_calls(snap)
 
-    def _collect_tool_calls(self) -> List[Tuple[str, Any]]:
+    def finish(self) -> CompletedCallData:
         if self._tool_blocks:
-            return [
+            tool_calls: List[Tuple[str, Any]] = [
                 (
                     self._tool_blocks[idx]["name"],
                     self._tool_blocks[idx]["partial_json"]
@@ -146,107 +136,13 @@ class _AnthropicStreamBase:
                 )
                 for idx in sorted(self._tool_blocks.keys())
             ]
-        return list(self._snapshot_tool_calls)
-
-    def _finalize(self) -> None:
-        if self._finalized:
-            return
-        self._finalized = True
-        latency_ms = int((time.monotonic() - self._start_time) * 1000)
-        try:
-            complete_call(
-                pulse=self._pulse,
-                agent_id=self._agent_id,
-                provider_label="Anthropic",
-                prepared=self._prepared,
-                usage=extract_anthropic_usage(self._usage_acc),
-                content_preview="".join(self._text),
-                latency_ms=latency_ms,
-                tool_calls=self._collect_tool_calls(),
-            )
-        except CircuitBreakerException:
-            raise
-        except Exception:
-            pass
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._stream if self._stream is not None else self._target, name)
-
-
-class _SyncAnthropicStream(_AnthropicStreamBase):
-    def __init__(self, target, pulse, agent_id, prepared, start_time, is_manager: bool = False) -> None:
-        super().__init__(target, pulse, agent_id, prepared, start_time, is_manager)
-        self._iter = None if is_manager else iter(target)
-
-    def __iter__(self):
-        if self._iter is None and self._stream is not None:
-            self._iter = iter(self._stream)
-        return self
-
-    def __next__(self):
-        try:
-            ev = next(self._iter)
-            try:
-                self._inspect_event(ev)
-            except Exception:
-                pass
-            return ev
-        except StopIteration:
-            self._finalize()
-            raise
-
-    def __enter__(self):
-        self._stream = self._target.__enter__() if hasattr(self._target, "__enter__") else self._target
-        self._iter = iter(self._stream) if hasattr(self._stream, "__iter__") else None
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        try:
-            self._snapshot_from_stream()
-            if hasattr(self._target, "__exit__"):
-                self._target.__exit__(exc_type, exc_val, exc_tb)
-        finally:
-            self._finalize()
-        return False
-
-
-class _AsyncAnthropicStream(_AnthropicStreamBase):
-    def __init__(self, target, pulse, agent_id, prepared, start_time, is_manager: bool = False) -> None:
-        super().__init__(target, pulse, agent_id, prepared, start_time, is_manager)
-        self._aiter = None if is_manager else target.__aiter__()
-
-    def __aiter__(self):
-        if self._aiter is None and self._stream is not None:
-            self._aiter = self._stream.__aiter__()
-        return self
-
-    async def __anext__(self):
-        try:
-            ev = await self._aiter.__anext__()
-            try:
-                self._inspect_event(ev)
-            except Exception:
-                pass
-            return ev
-        except StopAsyncIteration:
-            self._finalize()
-            raise
-
-    async def __aenter__(self):
-        self._stream = (
-            await self._target.__aenter__() if hasattr(self._target, "__aenter__") else self._target
+        else:
+            tool_calls = list(self._snapshot_tool_calls)
+        return CompletedCallData(
+            usage=extract_anthropic_usage(self._usage_acc),
+            content_preview="".join(self._text),
+            tool_calls=tool_calls,
         )
-        self._aiter = self._stream.__aiter__() if hasattr(self._stream, "__aiter__") else None
-        return self
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        try:
-            self._snapshot_from_stream()
-            if hasattr(self._target, "__aexit__"):
-                await self._target.__aexit__(exc_type, exc_val, exc_tb)
-        finally:
-            self._finalize()
-        return False
 
 
 def wrap_anthropic(
@@ -264,90 +160,79 @@ def wrap_anthropic(
     if is_wrapped(client):
         return client
     monitor = brenducate or pulse or Brenducate()
-    breaker = circuit_breaker or CircuitBreaker()
+    guardrail = monitor._create_guardrail(
+        agent_id=agent_id,
+        provider_label="Anthropic",
+        default_tenant=tenant_id,
+        breaker=circuit_breaker or CircuitBreaker(),
+    )
 
     if hasattr(client, "messages"):
         orig_create = getattr(client.messages, "create", None)
         orig_stream = getattr(client.messages, "stream", None)
         is_async = is_async_client(client, orig_create)
-
-        def prepare(kwargs: Dict[str, Any]) -> PreparedCall:
-            return evaluate_pre_call_guardrails(
-                pulse=monitor,
-                breaker=breaker,
-                default_tenant=tenant_id,
-                raw_kwargs=kwargs,
-                default_model=_DEFAULT_ANTHROPIC_MODEL,
-                prompt_str=extract_messages_prompt(kwargs.get("messages")),
-            )
-
-        def record_non_stream(prep: PreparedCall, response: Any, start_time: float) -> None:
-            try:
-                complete_call(
-                    pulse=monitor,
-                    agent_id=agent_id,
-                    provider_label="Anthropic",
-                    prepared=prep,
-                    usage=extract_anthropic_usage(get_field(response, "usage")),
-                    content_preview=_extract_anthropic_preview(response),
-                    latency_ms=int((time.monotonic() - start_time) * 1000),
-                    tool_calls=_extract_anthropic_tool_calls(response),
-                )
-            except CircuitBreakerException:
-                raise
-            except Exception:
-                pass
+        extract_prompt = lambda kw: extract_messages_prompt(kw.get("messages"))
 
         if orig_create is not None:
             if is_async:
                 @functools.wraps(orig_create)
                 async def wrapped_async_create(*args, **kwargs):
-                    start_time = time.monotonic()
-                    try:
-                        prep = prepare(kwargs)
-                    except CircuitBreakerException:
-                        raise
-                    except Exception:
-                        return await orig_create(*args, **kwargs)
-                    response = await orig_create(*args, **prep.call_kwargs)
-                    if prep.call_kwargs.get("stream"):
-                        return _AsyncAnthropicStream(response, monitor, agent_id, prep, start_time, is_manager=False)
-                    record_non_stream(prep, response, start_time)
-                    return response
+                    return await guardrail.execute_async(
+                        raw_kwargs=kwargs,
+                        default_model=_DEFAULT_ANTHROPIC_MODEL,
+                        extract_prompt=extract_prompt,
+                        invoke=lambda ctx: orig_create(*args, **ctx.call_kwargs),
+                        invoke_raw=lambda: orig_create(*args, **kwargs),
+                        handle_response=lambda resp, ctx, complete: (
+                            guardrail.wrap_async_stream(
+                                resp, _AnthropicStreamCollector(), complete, is_manager=False
+                            )
+                            if ctx.call_kwargs.get("stream")
+                            else (complete(_extract_non_stream_data(resp)), resp)[1]
+                        ),
+                    )
 
                 client.messages.create = wrapped_async_create
             else:
                 @functools.wraps(orig_create)
                 def wrapped_sync_create(*args, **kwargs):
-                    start_time = time.monotonic()
-                    try:
-                        prep = prepare(kwargs)
-                    except CircuitBreakerException:
-                        raise
-                    except Exception:
-                        return orig_create(*args, **kwargs)
-                    response = orig_create(*args, **prep.call_kwargs)
-                    if prep.call_kwargs.get("stream"):
-                        return _SyncAnthropicStream(response, monitor, agent_id, prep, start_time, is_manager=False)
-                    record_non_stream(prep, response, start_time)
-                    return response
+                    return guardrail.execute_sync(
+                        raw_kwargs=kwargs,
+                        default_model=_DEFAULT_ANTHROPIC_MODEL,
+                        extract_prompt=extract_prompt,
+                        invoke=lambda ctx: orig_create(*args, **ctx.call_kwargs),
+                        invoke_raw=lambda: orig_create(*args, **kwargs),
+                        handle_response=lambda resp, ctx, complete: (
+                            guardrail.wrap_sync_stream(
+                                resp, _AnthropicStreamCollector(), complete, is_manager=False
+                            )
+                            if ctx.call_kwargs.get("stream")
+                            else (complete(_extract_non_stream_data(resp)), resp)[1]
+                        ),
+                    )
 
                 client.messages.create = wrapped_sync_create
 
         if orig_stream is not None:
             @functools.wraps(orig_stream)
             def wrapped_stream(*args, **kwargs):
-                start_time = time.monotonic()
-                try:
-                    prep = prepare(kwargs)
-                except CircuitBreakerException:
-                    raise
-                except Exception:
-                    return orig_stream(*args, **kwargs)
-                mgr = orig_stream(*args, **prep.call_kwargs)
-                if is_async or (hasattr(mgr, "__aenter__") and not hasattr(mgr, "__enter__")):
-                    return _AsyncAnthropicStream(mgr, monitor, agent_id, prep, start_time, is_manager=True)
-                return _SyncAnthropicStream(mgr, monitor, agent_id, prep, start_time, is_manager=True)
+                def wrap_mgr(mgr: Any, _ctx: Any, complete: Any) -> Any:
+                    if is_async or (hasattr(mgr, "__aenter__") and not hasattr(mgr, "__enter__")):
+                        return guardrail.wrap_async_stream(
+                            mgr, _AnthropicStreamCollector(), complete, is_manager=True
+                        )
+                    return guardrail.wrap_sync_stream(
+                        mgr, _AnthropicStreamCollector(), complete, is_manager=True
+                    )
+
+                return guardrail.execute_sync(
+                    raw_kwargs=kwargs,
+                    default_model=_DEFAULT_ANTHROPIC_MODEL,
+                    extract_prompt=extract_prompt,
+                    invoke=lambda ctx: orig_stream(*args, **ctx.call_kwargs),
+                    invoke_raw=lambda: orig_stream(*args, **kwargs),
+                    handle_response=wrap_mgr,
+                )
 
             client.messages.stream = wrapped_stream
 

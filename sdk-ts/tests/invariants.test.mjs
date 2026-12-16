@@ -697,3 +697,173 @@ test("12. Code-Judo Regressions: double-wrap idempotency, queue-overflow delta r
     );
   });
 });
+
+test("13. CallGuardrail Deepening: Vercel two-phase degradation commit & early stream return finalization", async () => {
+  const { existsSync } = await import("node:fs");
+  const jsonResponse = (body, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+
+  // Confirm absorbed toolFingerprint module is deleted from build artifacts
+  assert.equal(existsSync(new URL("../dist/esm/toolFingerprint.js", import.meta.url)), false);
+  assert.equal(existsSync(new URL("../dist/cjs/toolFingerprint.js", import.meta.url)), false);
+
+  // 13a. Vercel without fallbackModel MUST NOT corrupt ExecutionState as degraded
+  const noFallbackTraces = [];
+  const sdkNoFb = new Brenducate({
+    apiKey: "br_live_vfb",
+    baseUrl: "http://mock.local",
+    enableBackgroundSync: false,
+    fetch: async (url, init) => {
+      if (String(url).includes("/v1/policies/sync")) {
+        return jsonResponse({
+          policy: { tenant_daily_degrade_usd: 0.05, tenant_daily_cap_usd: 5.0 },
+          period_date: "2026-12-16",
+          tenants: {
+            v_tenant: { spent_today_usd: 0.1, status: "degraded", override_mode: "auto" },
+          },
+        });
+      }
+      const parsed = JSON.parse(String(init?.body ?? "{}"));
+      const items = Array.isArray(parsed.traces) ? parsed.traces : [parsed];
+      noFallbackTraces.push(...items);
+      return jsonResponse({ status: "accepted" }, 202);
+    },
+  });
+  await sdkNoFb.syncPoliciesNow();
+
+  const expensiveModel = {
+    modelId: "gpt-5",
+    provider: "openai",
+    async doGenerate() {
+      return {
+        text: "still expensive",
+        usage: { promptTokens: 1000, completionTokens: 200 },
+      };
+    },
+    async doStream() {
+      throw new Error("not used");
+    },
+  };
+  const wrappedNoFb = wrapVercelModel(expensiveModel, { client: sdkNoFb });
+
+  let observedRunState = null;
+  await sdkNoFb.withTenant("v_tenant", async () => {
+    await wrappedNoFb.doGenerate({ prompt: "hello" });
+    observedRunState = Brenducate.getCurrentTenantRunState();
+  });
+  assert.equal(observedRunState.degradedModel, null);
+  assert.equal(observedRunState.wasDegraded, false);
+  assert.equal(
+    observedRunState.steps.some((s) => s.step_type === "degrade"),
+    false
+  );
+  await sdkNoFb.flush(500);
+  assert.equal(noFallbackTraces.length, 1);
+  assert.equal(noFallbackTraces[0].status, "COMPLETED");
+  assert.equal(noFallbackTraces[0].was_degraded, false);
+  assert.equal(noFallbackTraces[0].executed_model, "gpt-5");
+
+  // 13b. Vercel WITH fallbackModel commits degradation cleanly onto ExecutionState
+  const withFbTraces = [];
+  const sdkWithFb = new Brenducate({
+    apiKey: "br_live_vfb2",
+    baseUrl: "http://mock.local",
+    enableBackgroundSync: false,
+    fetch: async (url, init) => {
+      if (String(url).includes("/v1/policies/sync")) {
+        return jsonResponse({
+          policy: { tenant_daily_degrade_usd: 0.05, tenant_daily_cap_usd: 5.0 },
+          period_date: "2026-12-16",
+          tenants: {
+            v_tenant: { spent_today_usd: 0.1, status: "degraded", override_mode: "auto" },
+          },
+        });
+      }
+      const parsed = JSON.parse(String(init?.body ?? "{}"));
+      const items = Array.isArray(parsed.traces) ? parsed.traces : [parsed];
+      withFbTraces.push(...items);
+      return jsonResponse({ status: "accepted" }, 202);
+    },
+  });
+  await sdkWithFb.syncPoliciesNow();
+
+  const cheapModel = {
+    modelId: "gpt-5-mini",
+    provider: "openai",
+    async doGenerate() {
+      return {
+        text: "degraded ok",
+        usage: { promptTokens: 1000, completionTokens: 200 },
+      };
+    },
+    async doStream() {
+      throw new Error("not used");
+    },
+  };
+  const wrappedWithFb = wrapVercelModel(expensiveModel, {
+    client: sdkWithFb,
+    fallbackModel: cheapModel,
+  });
+
+  let degradedRunState = null;
+  await sdkWithFb.withTenant("v_tenant", async () => {
+    await wrappedWithFb.doGenerate({ prompt: "hello" });
+    degradedRunState = Brenducate.getCurrentTenantRunState();
+  });
+  assert.equal(degradedRunState.degradedModel, "gpt-5-mini");
+  assert.equal(degradedRunState.wasDegraded, true);
+  await sdkWithFb.flush(500);
+  assert.equal(withFbTraces.length, 1);
+  assert.equal(withFbTraces[0].status, "DEGRADED");
+  assert.equal(withFbTraces[0].was_degraded, true);
+  assert.equal(withFbTraces[0].executed_model, "gpt-5-mini");
+
+  // 13c. Early `break` on wrapped Anthropic AsyncIterable finalizes exactly once
+  const earlyTraces = [];
+  const sdkEarly = new Brenducate({
+    apiKey: "br_live_early",
+    baseUrl: "http://mock.local",
+    enableBackgroundSync: false,
+    fetch: async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}"));
+      const items = Array.isArray(parsed.traces) ? parsed.traces : [parsed];
+      earlyTraces.push(...items);
+      return jsonResponse({ status: "accepted" }, 202);
+    },
+  });
+  const mockAnthropic = wrapAnthropic(
+    {
+      messages: {
+        async create() {
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield {
+                type: "message_start",
+                message: { usage: { input_tokens: 500, output_tokens: 10 } },
+              };
+              yield { type: "content_block_delta", delta: { text: "chunk-1" } };
+              yield { type: "content_block_delta", delta: { text: "chunk-2" } };
+            },
+          };
+        },
+      },
+    },
+    { client: sdkEarly }
+  );
+  const stream = await sdkEarly.withTenant("early_t", () =>
+    mockAnthropic.messages.create({
+      model: "claude-sonnet-4-5-20250929",
+      stream: true,
+      messages: [{ role: "user", content: "hi" }],
+    })
+  );
+  for await (const ev of stream) {
+    if (ev.type === "content_block_delta") break;
+  }
+  await sdkEarly.flush(500);
+  assert.equal(earlyTraces.length, 1);
+  assert.equal(earlyTraces[0].input_tokens, 500);
+});
