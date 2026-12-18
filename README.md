@@ -38,7 +38,7 @@ OpenAI and Anthropic bill your company API key, not your individual customers. I
 | **API key custody** | Stored on a third-party gateway | **Keys never leave your server** |
 | **Outage blast radius** | Gateway downtime breaks production calls | **Strict fail-open (never blocks prod)** |
 | **Runaway loop protection** | Post-hoc alert after spend burns | **In-memory `<1ms` halt before next call** |
-| **Model step-downs** | Cross-provider swaps break tool schemas &amp; caches | **Same-family sticky step-down (preserves schemas &amp; caches)** |
+| **Model step-downs** | Cross-provider swaps break tool schemas | **Same-family step-down (run-start lock preserves prompt cache)** |
 | **Zero-dependency footprint** | Extra infra to deploy &amp; maintain | **Zero runtime deps (`brenducate` on npm / `brenducate-sdk` on PyPI)** |
 
 ---
@@ -204,13 +204,13 @@ except CircuitBreakerException as exc:
 <details>
 <summary><strong>Default Same-Family Smart Degradation Map</strong> (fully customizable per workspace)</summary>
 
-| Primary Model | Sticky Step-Down Model | Prompt Cache &amp; Tool Schemas |
+| Primary Model | Step-Down Model | Tool Schemas &amp; Prompt Cache |
 | :--- | :--- | :--- |
-| `claude-opus-4-5` | `claude-sonnet-4-5-20250929` | Preserved (Anthropic family) |
-| `claude-sonnet-4-5` | `claude-haiku-4-5-20251001` | Preserved (Anthropic family) |
-| `gpt-5.4` / `gpt-5` | `gpt-5-mini` | Preserved (OpenAI family) |
-| `gpt-5-mini` | `gpt-5-nano` | Preserved (OpenAI family) |
-| `gpt-4.1` | `gpt-4.1-mini` | Preserved (OpenAI family) |
+| `claude-opus-4-5` | `claude-sonnet-4-5-20250929` | Same Anthropic family (lock at run start to preserve prefix cache) |
+| `claude-sonnet-4-5` | `claude-haiku-4-5-20251001` | Same Anthropic family (lock at run start to preserve prefix cache) |
+| `gpt-5.4` / `gpt-5` | `gpt-5-mini` | Same OpenAI family (lock at run start to preserve prefix cache) |
+| `gpt-5-mini` | `gpt-5-nano` | Same OpenAI family (lock at run start to preserve prefix cache) |
+| `gpt-4.1` | `gpt-4.1-mini` | Same OpenAI family (lock at run start to preserve prefix cache) |
 
 </details>
 
@@ -219,7 +219,7 @@ except CircuitBreakerException as exc:
 ## Local Offline Mode vs. Brenducate Cloud
 
 - **Standalone Local-Only Mode (Free, MIT, Zero Account):** Omit `apiKey` / `BRENDUCATE_API_KEY` and the SDK makes **zero outbound network requests**—in-memory `<1ms` duplicate-loop detection, per-run caps, and same-family Smart Degradation all work completely offline inside a single process.
-- **Brenducate Cloud ([brenducate.com](https://www.brenducate.com)):** Add your workspace API key to unlock cross-serverless &amp; multi-worker daily/monthly per-tenant spend caps, the live Tenant Margin Ledger, 1-click Force Step-Down &amp; Block overrides synced across workers, and Slack/webhook alerts.
+- **Brenducate Cloud ([brenducate.com](https://www.brenducate.com)):** Add your workspace API key to unlock cross-serverless &amp; multi-worker daily/monthly per-tenant spend caps, the live Tenant Margin Ledger, 1-click Force Step-Down &amp; Block overrides synced across workers, and Slack/webhook alerts. *(Free tier included; [Founding Builder Pass](https://www.brenducate.com/dashboard.html#founder) is $29 one-time for Lifetime Pro — first 10 builders.)*
 
 ---
 
