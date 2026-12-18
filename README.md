@@ -219,7 +219,7 @@ except CircuitBreakerException as exc:
 ## Local Offline Mode vs. Brenducate Cloud
 
 - **Standalone Local-Only Mode (Free, MIT, Zero Account):** Omit `apiKey` / `BRENDUCATE_API_KEY` and the SDK makes **zero outbound network requests**—in-memory `<1ms` duplicate-loop detection, per-run caps, and same-family Smart Degradation all work completely offline inside a single process.
-- **Brenducate Cloud ([brenducate.com](https://www.brenducate.com)):** Add your workspace API key to unlock cross-serverless &amp; multi-worker daily/monthly per-tenant spend caps, the live Tenant Margin Ledger, 1-click Force Step-Down &amp; Block overrides synced across workers, and Slack/webhook alerts. *(Free tier included; [Founding Builder Pass](https://www.brenducate.com/dashboard.html#founder) is $29 one-time for Lifetime Pro — first 10 builders.)*
+- **Brenducate Cloud ([brenducate.com](https://www.brenducate.com)):** Add your workspace API key to unlock cross-serverless &amp; multi-worker daily/monthly per-tenant spend caps, the live Tenant Margin Ledger, 1-click Force Step-Down &amp; Block overrides synced across workers, and Slack/webhook alerts. *(Free tier included; [Founding Builder Pass Batch 1](https://www.brenducate.com/dashboard.html#founder) is $9 one-time for Lifetime Pro — first 5 builders, then $29 → $99/mo.)*
 
 ---
 
